@@ -1110,11 +1110,20 @@ async function createOwnedTabLeaseUnlocked(leaseKey: string, initialUrl?: string
   const targetUrl = (initialUrl && isSafeNavigationUrl(initialUrl)) ? initialUrl : BLANK_PAGE;
   const role = getOwnedWindowRole(leaseKey);
   if (getWindowMode(leaseKey) === 'dedicated') {
-    const windowIds = new Set([...automationSessions.values()].filter(lease => lease.dedicated).map(lease => lease.windowId));
-    const windows = await Promise.all([...windowIds].map(id => chrome.windows.get(id).catch(() => undefined)));
+    let windows: (chrome.windows.Window | undefined)[];
+    if (typeof chrome.windows.getAll === 'function') {
+      windows = await chrome.windows.getAll().catch(() => []);
+    } else {
+      const windowIds = new Set([...automationSessions.values()].filter(lease => lease.dedicated).map(lease => lease.windowId));
+      windows = await Promise.all([...windowIds].map(id => chrome.windows.get(id).catch(() => undefined)));
+    }
     const bounds = await dedicatedBounds(windows.flatMap(win =>
-      win?.left !== undefined && win.top !== undefined && win.width !== undefined && win.height !== undefined
-        ? [{ left: win.left, top: win.top, width: win.width, height: win.height }] : []));
+      win && win.state !== 'minimized'
+        && win.left !== undefined && win.top !== undefined
+        && win.width !== undefined && win.height !== undefined
+        && win.width > 0 && win.height > 0
+        ? [{ left: win.left, top: win.top, width: win.width, height: win.height }]
+        : []));
     const win = await chrome.windows.create({ url: targetUrl, focused: false, ...bounds });
     if (win?.id === undefined) throw new Error('Failed to create dedicated window');
     const [tab] = win.tabs?.length ? win.tabs : await chrome.tabs.query({ windowId: win.id });

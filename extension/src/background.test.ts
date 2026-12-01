@@ -300,6 +300,49 @@ describe('background tab isolation', () => {
     expect((await runtime.handleCommand({ id: 'list-after-close', action: 'sessions' })).data).toEqual([]);
   });
 
+  it('places dedicated windows avoiding all non-minimized Chrome windows including shifted tiles', async () => {
+    const { chrome, tabs } = createChromeMock();
+    const liveWindows: Array<{ id: number; type: string; state: string; focused: boolean; left: number; top: number; width: number; height: number }> = [
+      // Non-dedicated existing window at Stage-Manager-shifted tile 0 on secondary display
+      { id: 100, type: 'normal', state: 'normal', focused: true, left: 1736, top: 979, width: 1512, height: 934 },
+      // Minimized window on tile 2 should NOT block tile 2
+      { id: 101, type: 'normal', state: 'minimized', focused: false, left: 1512, top: 1913, width: 1512, height: 934 },
+    ];
+    (chrome as any).system = {
+      display: {
+        getInfo: vi.fn(async () => [
+          { isPrimary: true, workArea: { left: 0, top: 30, width: 1512, height: 919 } },
+          { isPrimary: false, workArea: { left: 1512, top: 979, width: 3024, height: 1868 } },
+        ]),
+      },
+    };
+    (chrome.windows as any).getAll = vi.fn(async () => liveWindows);
+    let nextId = 200;
+    chrome.windows.create.mockImplementation(async (opts: any) => {
+      const id = nextId++;
+      const tabId = id * 10;
+      const tab: MockTab = { id: tabId, windowId: id, url: opts.url ?? 'about:blank', groupId: -1 };
+      tabs.push(tab);
+      // Simulate Stage Manager clamping left=1512 -> 1736
+      const actualLeft = opts.left === 1512 ? 1736 : opts.left;
+      const win = { id, url: opts.url, type: 'normal', state: 'normal', focused: false, left: actualLeft, top: opts.top, width: opts.width, height: opts.height, tabs: [tab] };
+      liveWindows.push(win);
+      return win;
+    });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: runtime } = await import('./background');
+
+    const r1 = await runtime.handleCommand({ id: 'o1', action: 'tabs', op: 'new', windowMode: 'dedicated', session: 'ded-1', surface: 'browser' });
+    const r2 = await runtime.handleCommand({ id: 'o2', action: 'tabs', op: 'new', windowMode: 'dedicated', session: 'ded-2', surface: 'browser' });
+    const r3 = await runtime.handleCommand({ id: 'o3', action: 'tabs', op: 'new', windowMode: 'dedicated', session: 'ded-3', surface: 'browser' });
+    expect(r1.ok && r2.ok && r3.ok).toBe(true);
+
+    // 3 dedicated windows land on distinct non-occluded tiles: tile 2, tile 1, tile 3.
+    expect(chrome.windows.create).toHaveBeenNthCalledWith(1, expect.objectContaining({ focused: false, left: 1512, top: 1913, width: 1512, height: 934 }));
+    expect(chrome.windows.create).toHaveBeenNthCalledWith(2, expect.objectContaining({ focused: false, left: 3024, top: 979, width: 1512, height: 934 }));
+    expect(chrome.windows.create).toHaveBeenNthCalledWith(3, expect.objectContaining({ focused: false, left: 3024, top: 1913, width: 1512, height: 934 }));
+  });
+
   it('guards page commands against creating a session for a mistyped name', async () => {
     const { chrome } = createChromeMock();
     vi.stubGlobal('chrome', chrome);
