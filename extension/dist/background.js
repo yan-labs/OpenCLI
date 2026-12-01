@@ -2,6 +2,7 @@ const DEDICATED_PREFERRED_TILE = { width: 1280, height: 900 };
 const DEDICATED_MIN_TILE = { width: 900, height: 620 };
 const DEDICATED_MAX_TILE = { width: 1600, height: 1100 };
 const DEDICATED_CELL = { offsetX: 80, offsetY: 60 };
+const OCCUPIED_COVERAGE_THRESHOLD = 0.5;
 function dedicatedGrid(area) {
   const divisions = (length, preferred, min, max) => {
     const upper = Math.max(1, Math.floor(length / min));
@@ -17,11 +18,13 @@ function dedicatedTile(area, index) {
   const capacity = grid.cols * grid.rows;
   if (index >= capacity) {
     const step = index - capacity + 1;
+    const cascadeWidth = area.width > grid.width ? grid.width : Math.max(Math.min(area.width, DEDICATED_MIN_TILE.width), area.width - DEDICATED_CELL.offsetX * 2);
+    const cascadeHeight = area.height > grid.height ? grid.height : Math.max(Math.min(area.height, DEDICATED_MIN_TILE.height), area.height - DEDICATED_CELL.offsetY * 2);
     return {
-      left: area.left + step * DEDICATED_CELL.offsetX % (area.width - grid.width + 1),
-      top: area.top + step * DEDICATED_CELL.offsetY % (area.height - grid.height + 1),
-      width: grid.width,
-      height: grid.height
+      left: area.left + step * DEDICATED_CELL.offsetX % (area.width - cascadeWidth + 1),
+      top: area.top + step * DEDICATED_CELL.offsetY % (area.height - cascadeHeight + 1),
+      width: cascadeWidth,
+      height: cascadeHeight
     };
   }
   const i = (Math.trunc(index) % capacity + capacity) % capacity;
@@ -34,19 +37,76 @@ function dedicatedTile(area, index) {
     height: row === grid.rows - 1 ? area.height - row * grid.height : grid.height
   };
 }
-async function dedicatedBounds(occupied) {
-  if (!chrome.system?.display) return void 0;
-  const displays = (await chrome.system.display.getInfo()).filter((display) => display.workArea.width > 0 && display.workArea.height > 0).sort((a, b) => Number(a.isPrimary) - Number(b.isPrimary));
-  for (const display of displays) {
-    const area2 = display.workArea;
-    const grid = dedicatedGrid(area2);
-    for (let index = 0; index < grid.cols * grid.rows; index++) {
-      const tile = dedicatedTile(area2, index);
-      if (!occupied.some((window) => window.left === tile.left && window.top === tile.top)) return tile;
+function tileCoverage(tile, windows) {
+  const tileArea = tile.width * tile.height;
+  if (tileArea <= 0 || windows.length === 0) return 0;
+  const tRight = tile.left + tile.width;
+  const tBottom = tile.top + tile.height;
+  const clips = [];
+  for (const win of windows) {
+    if (win.width <= 0 || win.height <= 0) continue;
+    const left = Math.max(tile.left, win.left);
+    const top = Math.max(tile.top, win.top);
+    const right = Math.min(tRight, win.left + win.width);
+    const bottom = Math.min(tBottom, win.top + win.height);
+    if (right > left && bottom > top) {
+      clips.push({ left, top, width: right - left, height: bottom - top });
     }
   }
-  const area = displays[0]?.workArea;
-  return area && dedicatedTile(area, occupied.length);
+  if (clips.length === 0) return 0;
+  const xs = [...new Set(clips.flatMap((r) => [r.left, r.left + r.width]))].sort((a, b) => a - b);
+  let covered = 0;
+  for (let i = 0; i < xs.length - 1; i++) {
+    const x0 = xs[i];
+    const x1 = xs[i + 1];
+    const spans = [];
+    for (const r of clips) {
+      if (r.left <= x0 && r.left + r.width >= x1) spans.push([r.top, r.top + r.height]);
+    }
+    if (spans.length === 0) continue;
+    spans.sort((a, b) => a[0] - b[0]);
+    let coveredY = 0;
+    let [curStart, curEnd] = spans[0];
+    for (let j = 1; j < spans.length; j++) {
+      const [s, e] = spans[j];
+      if (s <= curEnd) curEnd = Math.max(curEnd, e);
+      else {
+        coveredY += curEnd - curStart;
+        curStart = s;
+        curEnd = e;
+      }
+    }
+    coveredY += curEnd - curStart;
+    covered += (x1 - x0) * coveredY;
+  }
+  return covered / tileArea;
+}
+async function dedicatedBounds(occupied) {
+  if (!chrome.system?.display) return void 0;
+  const allDisplays = (await chrome.system.display.getInfo()).filter((display) => display.isEnabled !== false && display.workArea.width > 0 && display.workArea.height > 0);
+  if (allDisplays.length === 0) return void 0;
+  const nonPrimary = allDisplays.filter((display) => !display.isPrimary);
+  const displays = nonPrimary.length > 0 ? nonPrimary : allDisplays;
+  let bestTile;
+  let bestCoverage = OCCUPIED_COVERAGE_THRESHOLD;
+  for (const display of displays) {
+    const area2 = display.workArea;
+    const grid2 = dedicatedGrid(area2);
+    for (let index = 0; index < grid2.cols * grid2.rows; index++) {
+      const tile = dedicatedTile(area2, index);
+      const coverage = tileCoverage(tile, occupied);
+      if (coverage < bestCoverage) {
+        bestCoverage = coverage;
+        bestTile = tile;
+        if (coverage === 0) return tile;
+      }
+    }
+  }
+  if (bestTile) return bestTile;
+  const area = displays[0].workArea;
+  const grid = dedicatedGrid(area);
+  const onDisplay = occupied.filter((win) => tileCoverage(area, [win]) > 0).length;
+  return dedicatedTile(area, Math.max(onDisplay, grid.cols * grid.rows));
 }
 
 const CHROME_METHODS = {
@@ -1739,9 +1799,14 @@ async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl) {
   const targetUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const role = getOwnedWindowRole(leaseKey);
   if (getWindowMode(leaseKey) === "dedicated") {
-    const windowIds = new Set([...automationSessions.values()].filter((lease) => lease.dedicated).map((lease) => lease.windowId));
-    const windows = await Promise.all([...windowIds].map((id) => chrome.windows.get(id).catch(() => void 0)));
-    const bounds = await dedicatedBounds(windows.flatMap((win2) => win2?.left !== void 0 && win2.top !== void 0 && win2.width !== void 0 && win2.height !== void 0 ? [{ left: win2.left, top: win2.top, width: win2.width, height: win2.height }] : []));
+    let windows;
+    if (typeof chrome.windows.getAll === "function") {
+      windows = await chrome.windows.getAll().catch(() => []);
+    } else {
+      const windowIds = new Set([...automationSessions.values()].filter((lease) => lease.dedicated).map((lease) => lease.windowId));
+      windows = await Promise.all([...windowIds].map((id) => chrome.windows.get(id).catch(() => void 0)));
+    }
+    const bounds = await dedicatedBounds(windows.flatMap((win2) => win2 && win2.state !== "minimized" && win2.left !== void 0 && win2.top !== void 0 && win2.width !== void 0 && win2.height !== void 0 && win2.width > 0 && win2.height > 0 ? [{ left: win2.left, top: win2.top, width: win2.width, height: win2.height }] : []));
     const win = await chrome.windows.create({ url: targetUrl, focused: false, ...bounds });
     if (win?.id === void 0) throw new Error("Failed to create dedicated window");
     const [tab2] = win.tabs?.length ? win.tabs : await chrome.tabs.query({ windowId: win.id });
