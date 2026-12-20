@@ -28,8 +28,14 @@ help、version 和 completion 保留各自格式；browser follow 模式使用 J
 
 ```sh
 opencli list search --site github
+opencli profile list
+export OPENCLI_PROFILE=work
+export OPENCLI_GROUP=work-research
+opencli browser group open "$OPENCLI_GROUP"
 opencli browser open https://example.com --session research
 opencli browser network --static --session research
+opencli browser close --session research
+opencli browser group close "$OPENCLI_GROUP"
 opencli browser chrome describe
 opencli adapter check github/search
 ```
@@ -161,7 +167,7 @@ Agent 在内部自动处理所有 `opencli browser` 命令——你只需用自�
 
 `browser` 可用命令包括：`open`、`state`、`click`、`type`、`fill`、`select`、`keys`、`wait`、`get`、`find`、`extract`、`frames`、`screenshot`、`scroll`、`back`、`eval`、`network`、`tab list`、`tab new`、`tab select`、`tab close`、`chrome describe`、`chrome call`、`close`。
 
-`opencli browser` 命令通过 `--session <name>` 指定页面 session。`opencli browser --session work open <url>` 和 `opencli browser --session work tab new [url]` 都会返回 target ID。`opencli browser --session work tab list` 用来查看当前已存在 tab 的 target ID，再通过 `--tab <targetId>` 把命令明确路由到某个 tab。`tab new` 只会新建 tab，不会改变默认浏览器目标；只有显式执行 `tab select <targetId>`，才会把该 tab 设为同一 session 后续未指定 target 的默认目标。
+先按 Chrome 身份创建任务组，再用 `--session <name>` 命名每张页面。`open` 和 `tab new` 返回目标 ID。同页多步操作复用同一会话，同组第二页使用另一个会话。`tab list` 可查看当前会话的目标 ID，`--tab <targetId>` 可明确指定操作目标。
 
 ## 为新站点写适配器
 
@@ -192,7 +198,7 @@ Agent 在内部自动处理所有 `opencli browser` 命令——你只需用自�
 
 Browser Bridge daemon 与扩展的通信端口固定为 `localhost:19825`，不再支持通过 `OPENCLI_DAEMON_PORT` 配置自定义端口。
 
-`opencli browser *` 通过 `--session <name>` 指定页面 session，默认使用前台窗口，并保留该 session 的 tab lease，直到你手动执行 `opencli browser --session <session> close` 或等空闲超时。浏览器型 adapter 默认使用后台 adapter 窗口并在命令结束后释放一次性 tab lease；如果需要调试最终页面，可以传 `--window foreground --keep-tab true`。
+专用窗口保留到 `group close` 验证所有页面都已关闭。浏览器型适配器的一次性租约会自动释放，持久租约可用 `browser --session <name> close --surface adapter` 释放。
 
 ## 内置命令
 
@@ -364,11 +370,7 @@ Albato、Goofish 和 Taobao 需要从本地 adapter 子目录安装，见[安装
 
 ### 任务完成后关闭临时标签页
 
-设置 `export OPENCLI_CLOSE_OWNED_TAB=1` 后，一次性 adapter 命令结束时会关闭
-当前租约拥有的标签；多步浏览器任务结束时执行 `opencli browser close --session <session>`。
-最后一个标签关闭后 Chrome 会自动关闭窗口，用户已有页面、其他会话和绑定的用户标签
-都会保留。默认的窗口复用策略、空闲回收、`--keep-tab true` 和持久站点会话不变；
-需要让默认持久化的 adapter 单次运行后清理时，可加 `--site-session ephemeral`。
+先用 `opencli profile list` 确认身份，设置 `OPENCLI_PROFILE` 和 `OPENCLI_GROUP`，再运行 `browser group open`。任务结束先关闭各会话，再执行 `opencli browser group close "$OPENCLI_GROUP"`。仍打开的登录弹窗也会出现在关组检查结果里。
 
 清理使用独立 action，旧扩展会在释放租约前拒绝请求。清理失败或扩展过旧时会单独
 输出警告，保留身份信息。可重试显式浏览器清理，或手动关闭残留的一次性 adapter

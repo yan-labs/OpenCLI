@@ -161,9 +161,11 @@ function createChromeMock() {
         }
         removeEmptyGroups();
       }),
+      onCreated: { addListener: vi.fn() } as Listener<(tab: chrome.tabs.Tab) => Promise<void>>,
       onUpdated: { addListener: vi.fn(), removeListener: vi.fn() } as Listener<(id: number, info: chrome.tabs.TabChangeInfo) => void>,
       onRemoved: { addListener: vi.fn() } as Listener<(tabId: number) => void>,
     },
+    webNavigation: { onCreatedNavigationTarget: { addListener: vi.fn() } },
     tabGroups: {
       TAB_GROUP_ID_NONE: -1,
       get: vi.fn(async (groupId: number) => {
@@ -322,6 +324,83 @@ describe('background tab isolation', () => {
     expect(chrome.tabs.remove.mock.calls.flat()).toEqual([10, 11, 42]);
     expect(tabs.some(tab => tab.windowId === 9)).toBe(false);
     expect(tabs.some(tab => tab.id === 2)).toBe(true);
+  });
+
+  it('keeps a selected tab dedicated and rejects replacing its task lease', async () => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.windows.create.mockImplementationOnce(async ({ url }) => {
+      const anchor = { id: 42, windowId: 9, url, groupId: -1 };
+      tabs.push(anchor);
+      return { id: 9, tabs: [anchor], url, focused: false, width: 1280, height: 900, type: 'normal' };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: runtime } = await import('./background');
+    const taskGroup = 'review';
+    const session = 'original';
+    await runtime.handleCommand({ id: 'group', action: 'group-open', taskGroup });
+    await runtime.handleCommand({ id: 'new', action: 'tabs', op: 'new', url: 'https://source.example', taskGroup, session });
+    await expect(runtime.handleCommand({ id: 'select', action: 'tabs', op: 'select', page: 'target-10', taskGroup, session }))
+      .resolves.toMatchObject({ ok: true });
+    await expect(runtime.handleCommand({ id: 'sessions', action: 'sessions' }))
+      .resolves.toMatchObject({ data: [{ session, group: taskGroup, dedicated: true }] });
+    await expect(runtime.handleCommand({ id: 'repeat', action: 'tabs', op: 'new', taskGroup, session }))
+      .resolves.toMatchObject({ ok: false, errorCode: 'usage_error' });
+    await expect(runtime.handleCommand({ id: 'status', action: 'group-status', taskGroup }))
+      .resolves.toMatchObject({ data: { tabs: [{ tabId: 10, session }] } });
+  });
+
+  it('moves child tabs to the source group and reports popups that cannot move', async () => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.windows.create.mockImplementationOnce(async ({ url }) => {
+      const anchor = { id: 42, windowId: 9, url, groupId: -1 };
+      tabs.push(anchor);
+      return { id: 9, tabs: [anchor], url, focused: false, width: 1280, height: 900, type: 'normal' };
+    });
+    chrome.tabs.remove.mockImplementation(async id => { tabs.splice(tabs.findIndex(tab => tab.id === id), 1); });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: runtime } = await import('./background');
+    const taskGroup = 'oauth';
+    await runtime.handleCommand({ id: 'group', action: 'group-open', taskGroup });
+    await runtime.handleCommand({ id: 'new', action: 'tabs', op: 'new', url: 'https://source.example', taskGroup, session: 'source' });
+    tabs.push(
+      { id: 80, windowId: 10, url: 'https://child.example', groupId: -1 },
+      { id: 81, windowId: 11, url: 'https://popup.example', groupId: -1 },
+    );
+    await chrome.tabs.onCreated.addListener.mock.calls[0][0]({ id: 80, openerTabId: 10 });
+    expect(tabs.find(tab => tab.id === 80)).toMatchObject({ windowId: 9, groupId: 100 });
+    chrome.tabs.move.mockRejectedValueOnce(new Error('This popup cannot be moved'));
+    await chrome.webNavigation.onCreatedNavigationTarget.addListener.mock.calls[0][0]({ sourceTabId: 80, tabId: 81 });
+    await runtime.handleCommand({ id: 'close', action: 'close-window', session: 'source', taskGroup });
+    await expect(runtime.handleCommand({ id: 'close-group', action: 'group-close', taskGroup }))
+      .resolves.toMatchObject({ ok: false, errorCode: 'group_has_tabs', data: { remaining: 2, tabs: [
+        { tabId: 80, windowId: 9 }, { tabId: 81, windowId: 11 },
+      ] } });
+  });
+
+  it('requires a live group for native tab and window creation but allows queries', async () => {
+    const { chrome, tabs } = createChromeMock();
+    chrome.windows.create.mockImplementation(async ({ url }) => {
+      const id = url.startsWith('chrome-extension:') ? 42 : 43;
+      const tab = { id, windowId: id, url, groupId: -1 };
+      tabs.push(tab);
+      return { id, tabs: [tab], url, focused: false, width: 1280, height: 900, type: 'normal' };
+    });
+    vi.stubGlobal('chrome', chrome);
+    const { __test__: runtime } = await import('./background');
+    const native = (chromeMethod: string, chromeArgs: unknown[], taskGroup?: string) => runtime.handleCommand({
+      id: chromeMethod, action: 'chrome-call', chromeMethod, chromeArgs, taskGroup,
+    });
+    await expect(native('tabs.query', [{}])).resolves.toMatchObject({ ok: true });
+    for (const method of ['tabs.create', 'windows.create']) {
+      await expect(native(method, [{}])).resolves.toMatchObject({ ok: false, errorCode: 'group_required' });
+      await expect(native(method, [{}], 'missing')).resolves.toMatchObject({ ok: false, errorCode: 'group_required' });
+    }
+    await runtime.handleCommand({ id: 'group', action: 'group-open', taskGroup: 'native' });
+    await expect(native('tabs.create', [{ url: 'https://child.example', windowId: 2 }], 'native'))
+      .resolves.toMatchObject({ ok: true, data: { windowId: 42, groupId: 100 } });
+    await expect(native('windows.create', [{ url: 'https://window.example' }], 'native'))
+      .resolves.toMatchObject({ ok: true, data: { id: 42 } });
+    expect(tabs.find(tab => tab.id === 43)).toMatchObject({ windowId: 42, groupId: 100 });
   });
 
   it('places dedicated windows avoiding all non-minimized Chrome windows including shifted tiles', async () => {

@@ -9,12 +9,12 @@ import { dedicatedBounds } from './dedicated-layout.js';
 
 declare const __OPENCLI_COMPAT_RANGE__: string;
 
-import { callChrome, describeChrome, ChromeApiError } from './chrome-api';
+import { callChrome, createsChromePages, describeChrome, ChromeApiError } from './chrome-api';
 import type { Command, Result } from './protocol';
 import { DAEMON_HOST, DAEMON_PORT, DAEMON_WS_URL, DAEMON_PING_URL } from './protocol';
 import { removeIdleInteractivePlaceholder } from './idle-container';
-import { findTaskGroup, forgetTaskMarker, markerUrl, saveTaskMarker, sweepTaskMarkers } from './task-groups';
-import { removeBrowserTab } from './tab-close';
+import { type TaskGroup, findTaskGroup, forgetTaskMarker, markerUrl, saveTaskMarker, sweepTaskMarkers } from './task-groups';
+import { removeBrowserTab, windowExists } from './tab-close';
 import * as executor from './cdp';
 import * as identity from './identity';
 import { executeWithJournal } from './journal';
@@ -313,6 +313,7 @@ type TargetLease = {
 
 const automationSessions = new Map<string, TargetLease>();
 const liveTaskGroups = new Set<string>();
+const taskChildTabs = new Map<number, string>();
 const IDLE_TIMEOUT_DEFAULT = 30_000;      // 30s — adapter-driven automation
 const IDLE_TIMEOUT_INTERACTIVE = 600_000; // 10min — human-paced browser:* / operate:*
 const IDLE_TIMEOUT_NONE = -1;             // borrowed bound tabs stay bound until unbound/closed
@@ -372,6 +373,7 @@ type StoredRegistry = {
   };
   leases: Record<string, StoredLease>;
   taskGroups?: string[];
+  taskChildTabs?: [number, string][];
 };
 
 class CommandFailure extends Error {
@@ -552,6 +554,7 @@ async function readRegistry(): Promise<StoredRegistry> {
       },
       leases: stored.leases as Record<string, StoredLease>,
       taskGroups: stored.taskGroups,
+      taskChildTabs: stored.taskChildTabs,
     };
   } catch {
     return emptyRegistry();
@@ -598,6 +601,7 @@ async function persistRuntimeState(): Promise<void> {
     },
     leases,
     taskGroups: [...liveTaskGroups],
+    taskChildTabs: [...taskChildTabs],
   });
 }
 
@@ -1236,6 +1240,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   // Same wake-before-recovery hazard as windows.onRemoved.
   await workerReady;
   identity.evictTab(tabId);
+  taskChildTabs.delete(tabId);
   for (const [leaseKey, session] of automationSessions.entries()) {
     if (session.preferredTabId === tabId) {
       if (session.idleTimer) clearTimeout(session.idleTimer);
@@ -1247,6 +1252,48 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   }
   await persistRuntimeState();
 });
+
+// Keep attribution even when Chrome refuses to move a popup into a normal window.
+async function adoptTaskTab(tabId: number, name: string, group: TaskGroup | undefined): Promise<chrome.tabs.Tab> {
+  const tab = await chrome.tabs.get(tabId);
+  taskChildTabs.set(tabId, name);
+  await persistRuntimeState();
+  if (!group || (tab.windowId === group.windowId && tab.groupId === group.groupId)) return tab;
+  try {
+    if (tab.windowId !== group.windowId) await chrome.tabs.move(tabId, { windowId: group.windowId, index: -1 });
+    await chrome.tabs.group({ tabIds: tabId, groupId: group.groupId });
+  } catch (error) {
+    console.warn('[opencli] Could not move task child tab into its group:', error);
+  }
+  return chrome.tabs.get(tabId);
+}
+
+function taskNameForTab(tabId: number): string | undefined {
+  const lease = [...automationSessions].find(([, entry]) => entry.preferredTabId === tabId);
+  return taskChildTabs.get(tabId) ?? (lease && getTaskGroupFromKey(lease[0]));
+}
+
+function taskTabCreated(sourceTabId: number, tabId: number): Promise<void> {
+  const sourceTask = taskNameForTab(sourceTabId);
+  return withLeaseMutation(async () => {
+    await workerReady;
+    if (taskChildTabs.has(tabId)) return;
+    const name = sourceTask ?? taskNameForTab(sourceTabId);
+    if (!name) return;
+    const group = await findTaskGroup(name);
+    if (group?.anchorId === tabId) return;
+    try {
+      await adoptTaskTab(tabId, name, group);
+    } catch {
+      // The page may close itself during OAuth.
+    }
+  });
+}
+
+chrome.tabs.onCreated?.addListener(tab => {
+  if (tab.openerTabId !== undefined && tab.id !== undefined) return taskTabCreated(tab.openerTabId, tab.id);
+});
+chrome.webNavigation?.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => taskTabCreated(sourceTabId, tabId));
 
 // ─── Lifecycle events ────────────────────────────────────────────────
 
@@ -1372,7 +1419,8 @@ async function handleTaskGroup(cmd: Command): Promise<Result> {
     try {
       const group = await findTaskGroup(name);
       if (!group && cmd.action === 'group-open') {
-        if ([...automationSessions.keys()].some(key => getTaskGroupFromKey(key) === name)) {
+        if ([...automationSessions.keys()].some(key => getTaskGroupFromKey(key) === name) ||
+            [...taskChildTabs.values()].includes(name)) {
           throw new CommandFailure('group_anchor_missing', 'The original group anchor is missing. Close its remaining sessions before reopening the group.');
         }
         const windows = await chrome.windows.getAll();
@@ -1401,14 +1449,18 @@ async function handleTaskGroup(cmd: Command): Promise<Result> {
       if (!group) requireTaskGroup(name);
       const { windowId, groupId, anchorId } = group;
       const tabs = (await chrome.tabs.query({ windowId })).filter(tab => tab.id !== anchorId);
-      // Also report leased tabs dragged out of the task window.
-      const listed = new Set(tabs.map(tab => tab.id));
-      for (const [key, lease] of automationSessions) {
-        if (getTaskGroupFromKey(key) !== name || lease.preferredTabId === null || listed.has(lease.preferredTabId)) continue;
-        const tab = await chrome.tabs.get(lease.preferredTabId).catch(() => null);
-        if (tab) tabs.push(tab);
+      // Include task pages Chrome kept in separate windows and tabs moved by the user.
+      const tracked = new Set([
+        ...[...taskChildTabs].filter(([, task]) => task === name).map(([id]) => id),
+        ...[...automationSessions].filter(([key]) => getTaskGroupFromKey(key) === name)
+          .map(([, lease]) => lease.preferredTabId),
+      ]);
+      for (const tab of await chrome.tabs.query({})) {
+        if (tracked.has(tab.id!) && !tabs.some(listed => listed.id === tab.id)) tabs.push(tab);
       }
       const data = { name, contextId: currentContextId, windowId, groupId, remaining: tabs.length, tabs: tabs.map(tab => ({
+        tabId: tab.id,
+        windowId: tab.windowId,
         url: tab.url ?? tab.pendingUrl ?? null,
         session: [...automationSessions.values()].find(lease => lease.preferredTabId === tab.id)?.session ?? null,
       })) };
@@ -1417,7 +1469,8 @@ async function handleTaskGroup(cmd: Command): Promise<Result> {
           return { id: cmd.id, ok: false, errorCode: 'group_has_tabs', error: 'Close the remaining tabs before closing the group.', data };
         }
         // If someone adds a tab after the check, only the anchor is removed.
-        await removeBrowserTab(anchorId);
+        await removeBrowserTab(anchorId, true);
+        if (await windowExists(windowId)) throw new CommandFailure('window_close_failed', 'The Chrome task window is still open.');
         await forgetTaskMarker(name);
         liveTaskGroups.delete(name);
         await persistRuntimeState();
@@ -1458,11 +1511,21 @@ async function handleCommand(cmd: Command): Promise<Result> {
   if (cmd.action === 'chrome-describe' || cmd.action === 'chrome-call') {
     try {
       if (cmd.action === 'chrome-describe') return { id: cmd.id, ok: true, data: await describeChrome(cmd.chromeMethod) };
-      return await withLeaseMutation(async () => ({ id: cmd.id, ok: true, data: await callChrome(
-        cmd.chromeMethod ?? '', cmd.chromeArgs ?? [],
-        new Set([...automationSessions.values()].map(s => s.preferredTabId).filter((id): id is number => id !== null)),
-        new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map(c => c.groupId).filter((id): id is number => id !== null)]),
-      ) }));
+      await workerReady;
+      return await withLeaseMutation(async () => {
+        const method = cmd.chromeMethod ?? '';
+        const name = cmd.taskGroup?.trim();
+        const group = createsChromePages(method)
+          ? (name && await findTaskGroup(name)) || requireTaskGroup(name)
+          : undefined;
+        const data = await callChrome(
+          method, cmd.chromeArgs ?? [],
+          new Set([...automationSessions.values()].map(s => s.preferredTabId).filter((id): id is number => id !== null)),
+          new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map(c => c.groupId).filter((id): id is number => id !== null)]),
+          group && name ? { windowId: group.windowId, adopt: (id: number) => adoptTaskTab(id, name, group) } : undefined,
+        );
+        return { id: cmd.id, ok: true, data };
+      });
     } catch (error) { return errorResult(cmd.id, error); }
   }
   const session = getSessionName(cmd.session);
@@ -1910,14 +1973,8 @@ async function handleFrames(cmd: Command, leaseKey: string): Promise<Result> {
 function preferOwnedTab(leaseKey: string, tabId: number): void {
   const session = automationSessions.get(leaseKey);
   if (!session?.owned) return;
-  setLeaseSession(leaseKey, {
-    session: session.session,
-    surface: session.surface,
-    kind: session.kind,
-    windowId: session.windowId,
-    owned: true,
-    preferredTabId: tabId,
-  });
+  session.preferredTabId = tabId;
+  void persistRuntimeState();
 }
 
 async function handleNavigate(cmd: Command, leaseKey: string): Promise<Result> {
@@ -2433,6 +2490,11 @@ async function sweepIdlePlaceholder(): Promise<void> {
 
 async function reconcileTargetLeaseRegistry(): Promise<void> {
   const registry = await readRegistry();
+  taskChildTabs.clear();
+  const existingTabs = registry.taskChildTabs?.length ? await chrome.tabs.query({}) : [];
+  for (const [id, task] of registry.taskChildTabs ?? []) {
+    if (existingTabs.some(tab => tab.id === id)) taskChildTabs.set(id, task);
+  }
   liveTaskGroups.clear();
   for (const name of registry.taskGroups ?? []) liveTaskGroups.add(name);
   // Restore the orphan-group ledger (readRegistry already coerced it to a

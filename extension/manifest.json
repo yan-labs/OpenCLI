@@ -13,6 +13,7 @@
     "identity",
     "identity.email",
     "tabGroups",
+    "webNavigation",
     "downloads",
     "system.display"
   ],

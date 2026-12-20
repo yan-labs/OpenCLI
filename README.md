@@ -28,15 +28,21 @@ help, version and completion retain their own formats; browser follow modes use 
 
 ```sh
 opencli list search --site github
+opencli profile list
+export OPENCLI_PROFILE=work
+export OPENCLI_GROUP=work-research
+opencli browser group open "$OPENCLI_GROUP"
 opencli browser open https://example.com --session research
 opencli browser network --static --session research
+opencli browser close --session research
+opencli browser group close "$OPENCLI_GROUP"
 opencli browser chrome describe
 opencli adapter check github/search
 ```
 
 `list` returns compact, paginated capabilities (`commands`, `total`, `nextOffset`);
 read arguments with `<command> --help -f json`. Page scope is `--session`, native
-Chrome calls need no session. Adapter authoring is grouped under `adapter init|check|test`.
+Chrome reads need no session or task group. Creating pages requires an open task group. Adapter authoring is grouped under `adapter init|check|test`.
 `state --diagnostics` and `network --static` replace `analyze` and `discover`.
 This changes CLI syntax and JSON output. JS adapters keep `cli({...})`,
 `func(args)` and `func(page, args)`; adapter `defaultFormat` no longer changes the CLI default.
@@ -89,7 +95,7 @@ Each Chrome profile runs its own OpenCLI extension instance. If you use multiple
 opencli profile list
 opencli profile rename <contextId> work
 opencli profile use work
-opencli --profile work browser main state
+opencli --profile work browser sessions
 ```
 
 With only one connected profile, OpenCLI uses it automatically. With multiple connected profiles and no default, OpenCLI asks you to choose instead of guessing.
@@ -123,21 +129,7 @@ If you want to add your own commands, start with the [Extending OpenCLI guide](.
 
 ### Close temporary browser tabs after use
 
-To remove temporary owned tabs when a workflow finishes:
-
-```bash
-export OPENCLI_CLOSE_OWNED_TAB=1
-opencli web read --url https://example.com --stdout true
-# Multi-step browser sessions stay open between calls; close explicitly at the end:
-opencli browser close --session research
-```
-
-This opts into closing only the current lease's owned tab. Chrome closes its
-window automatically if no tabs remain; existing user pages and other sessions
-are preserved. Bound tabs are detached and kept open. The default reusable
-container policy, idle expiry, `--keep-tab true`, and persistent site sessions
-remain unchanged. Use `--site-session ephemeral` for one-shot reads of adapters
-that otherwise keep a persistent site session.
+Open a task group in the intended Chrome profile before running browser commands or browser-backed adapters. Set `OPENCLI_GROUP` to route every step into the same dedicated window. One-shot adapters release their tabs automatically. Close any remaining sessions, then run `opencli browser group close "$OPENCLI_GROUP"`. If Chrome keeps an OAuth popup separate, the close check still lists it.
 
 Cleanup uses a dedicated action, so older extensions reject it without releasing
 the lease, and requires an extension acknowledgement. If cleanup fails or the extension
@@ -200,7 +192,7 @@ The agent handles all the `opencli browser` commands internally — you just des
 
 Available browser commands include `open`, `state`, `click`, `type`, `fill`, `select`, `keys`, `wait`, `get`, `find`, `extract`, `frames`, `screenshot`, `scroll`, `back`, `eval`, `network`, `tab list`, `tab new`, `tab select`, `tab close`, `chrome describe`, `chrome call`, and `close`.
 
-`opencli browser` commands require a `--session <name>` option for page operations. `opencli browser --session work open <url>` and `opencli browser --session work tab new [url]` both return a target ID. Use `opencli browser --session work tab list` to inspect target IDs, then pass `--tab <targetId>` to route a command to a specific tab. `tab new` creates a new tab without changing the default browser target; only `tab select <targetId>` promotes that tab to the default target for later untargeted commands in the same session.
+Open a task group and use `--session <name>` for each page. `open` and `tab new` return a target ID. Reuse the same session for a multi-step flow on one page. To open a second tab in the same group, use a different session name. Use `tab list` for the current session's target ID and `--tab <targetId>` to route the command.
 
 ## Writing a new adapter
 
@@ -230,7 +222,7 @@ When the site you need is not yet covered, use the `opencli-adapter-author` skil
 | `OPENCLI_VERBOSE` | `false` | Enable verbose logging (`-v` flag also works) |
 | `DEBUG_SNAPSHOT` | — | Set to `1` for DOM snapshot debug output |
 
-`opencli browser *` requires an explicit `--session <name>` option for page operations, uses a foreground browser window by default, and keeps that session's tab lease until `opencli browser --session <session> close` or idle cleanup. Browser-backed adapters use a background adapter window and release one-shot tab leases by default. Interactive adapters can declare `siteSession: 'persistent'` to keep a stable site tab for continuity; pass `--site-session ephemeral` for a one-shot tab.
+Each task group's dedicated window stays open until `group close` confirms all pages are closed. Browser-backed adapters can declare `siteSession: 'persistent'` to keep a stable site tab for continuity. Use `--site-session ephemeral` for a one-shot tab.
 
 ## Built-in Commands
 

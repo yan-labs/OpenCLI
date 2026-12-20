@@ -835,7 +835,10 @@ export function registerBrowserCommands(program: Command): Command {
       if (!Array.isArray(chromeArgs)) throw Object.assign(new Error('Chrome arguments must be a JSON array.'), { code: 'invalid_args' });
       const result = await sendCommand(mode, {
         surface: 'browser',
-        ...profileRouteParams(getBrowserProfileSelection(command)), chromeMethod: method, chromeArgs
+        ...profileRouteParams(getBrowserProfileSelection(command)),
+        ...(['tabs.create', 'tabs.duplicate', 'windows.create'].includes(method ?? '') &&
+          { taskGroup: process.env.OPENCLI_GROUP?.trim() }),
+        chromeMethod: method, chromeArgs
       });
       emitResult(result);
     } catch (error) {
@@ -845,7 +848,7 @@ export function registerBrowserCommands(program: Command): Command {
   });
   nativeChrome.command('describe').argument('[method]').description('List supported methods or inspect signature and live permissions').action(nativeAction('chrome-describe'));
   nativeChrome.command('call').argument('<method>').argument('[args]', 'JSON array of native positional arguments', '[]')
-    .description('Call a Chrome browser-management method; created resources persist').action(nativeAction('chrome-call'));
+    .description('Call a Chrome browser-management method; page creation requires a task group').action(nativeAction('chrome-call'));
 
   // ── Find (structured CSS query, agent-native) ──
   //
