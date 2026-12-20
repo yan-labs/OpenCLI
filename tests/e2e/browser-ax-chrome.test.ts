@@ -19,6 +19,7 @@ type Command = {
   id: string;
   action: string;
   session?: string;
+  taskGroup?: string;
   surface?: 'browser' | 'adapter';
   page?: string;
   url?: string;
@@ -362,6 +363,7 @@ describe('Browser Bridge AX real Chrome smoke', () => {
   let chromeStderr = '';
   let userDataDir = '';
   let skipReason = '';
+  const taskGroup = 'ax-chrome-smoke';
 
   beforeAll(async () => {
     bridge = await startFakeBridge();
@@ -392,7 +394,15 @@ describe('Browser Bridge AX real Chrome smoke', () => {
       const message = `${err instanceof Error ? err.message : String(err)}${tail ? `\nChrome stderr:\n${tail}` : ''}`;
       if (shouldFailOnBridgeUnavailable()) throw new Error(message);
       skipReason = message;
+      return;
     }
+    const testBridge = bridge;
+    const opened = await testBridge.sendCommand({ action: 'group-open', taskGroup });
+    expect(opened.ok, opened.error).toBe(true);
+    bridge = {
+      ...testBridge,
+      sendCommand: command => testBridge.sendCommand({ taskGroup, ...command }),
+    };
   }, 60_000);
 
   afterAll(async () => {
@@ -448,7 +458,14 @@ describe('Browser Bridge AX real Chrome smoke', () => {
     const port = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n')[0];
     const direct = new CDPBridge();
     try {
-      const page = await direct.connect({ cdpEndpoint: `http://127.0.0.1:${port}` });
+      const endpoints = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json() as Array<{
+        type: string;
+        url: string;
+        webSocketDebuggerUrl: string;
+      }>;
+      const fixtureTab = endpoints.find(target => target.type === 'page' && target.url === 'about:blank');
+      expect(fixtureTab).toBeDefined();
+      const page = await direct.connect({ cdpEndpoint: fixtureTab!.webSocketDebuggerUrl });
       for (const backend of ['direct', 'extension']) {
         const session = `capture-${backend}-${Date.now()}`;
         const command = async (cmd: Omit<Command, 'id'>) => {
@@ -500,15 +517,20 @@ describe('Browser Bridge AX real Chrome smoke', () => {
       return;
     }
     const suffix = Date.now();
-    const borrowed = { session: `borrowed-${suffix}`, surface: 'browser' as const };
+    const borrowed = { session: `borrowed-${suffix}`, surface: 'browser' as const, taskGroup: undefined };
     const bound = await bridge!.sendCommand({ action: 'bind', ...borrowed });
     expect(bound.ok, bound.error).toBe(true);
-    const first = { session: `cleanup-first-${suffix}`, surface: 'adapter' as const };
-    const second = { session: `cleanup-second-${suffix}`, surface: 'adapter' as const };
+    const cleanupGroup = { taskGroup: `cleanup-${suffix}` };
+    const opened = await bridge!.sendCommand({ action: 'group-open', ...cleanupGroup });
+    expect(opened.ok, opened.error).toBe(true);
+    const first = { ...cleanupGroup, session: `cleanup-first-${suffix}`, surface: 'adapter' as const };
+    const second = { ...cleanupGroup, session: `cleanup-second-${suffix}`, surface: 'adapter' as const };
     const nav = await bridge!.sendCommand({ action: 'navigate', ...first, url: site!.url });
     const other = await bridge!.sendCommand({ action: 'navigate', ...second, url: site!.url });
     expect(nav.ok, nav.error).toBe(true);
     expect(other.ok, other.error).toBe(true);
+    expect(await bridge!.sendCommand({ action: 'group-close', ...cleanupGroup }))
+      .toMatchObject({ ok: false, errorCode: 'group_has_tabs', data: { remaining: 2 } });
     const targets = async () => {
       const port = fs.readFileSync(path.join(userDataDir, 'DevToolsActivePort'), 'utf8').split('\n')[0];
       const response = await fetch(`http://127.0.0.1:${port}/json/list`);
@@ -532,6 +554,8 @@ describe('Browser Bridge AX real Chrome smoke', () => {
     expect(await bridge!.sendCommand({ action: 'close-owned-tab', ...second }))
       .toMatchObject({ ok: true, data: { tabCleanup: 'closed-owned-tab' } });
     expect(await targets()).not.toContain(other.page);
+    expect(await bridge!.sendCommand({ action: 'group-close', ...cleanupGroup }))
+      .toMatchObject({ ok: true, data: { closed: true, remaining: 0 } });
     expect(await targets()).toContain(bound.page);
   }, 60_000);
 

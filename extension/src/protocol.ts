@@ -15,6 +15,7 @@ export type Action =
   | 'close-window'
   | 'close-owned-tab'
   | 'sessions'
+  | 'group-open' | 'group-close' | 'group-status' | 'profile-identity'
   | 'set-file-input'
   | 'insert-text'
   | 'bind'
@@ -40,6 +41,7 @@ export interface Command {
   chromeArgs?: unknown[];
   /** Browser session name for tab/page continuity. */
   session?: string;
+  taskGroup?: string;
   requireExistingSession?: boolean;
   /** Runtime surface selecting owned container policy. */
   surface?: 'browser' | 'adapter';

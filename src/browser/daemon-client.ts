@@ -222,7 +222,7 @@ function isPreConnectFetchError(err: unknown): boolean {
 
 export interface DaemonCommand extends Partial<SlotPolicy> {
   id: string;
-  action: 'chrome-call' | 'chrome-describe' | 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'close-owned-tab' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release' | 'slot-acquire' | 'sessions';
+  action: 'chrome-call' | 'chrome-describe' | 'exec' | 'navigate' | 'tabs' | 'cookies' | 'screenshot' | 'close-window' | 'close-owned-tab' | 'set-file-input' | 'insert-text' | 'bind' | 'network-capture-start' | 'network-capture-read' | 'wait-download' | 'cdp' | 'frames' | 'lease-release' | 'slot-acquire' | 'sessions' | 'group-open' | 'group-close' | 'group-status' | 'profile-identity';
   retainIncomplete?: boolean;
   /** slot-acquire: pooled site and queue wait budget (policy fields via SlotPolicy). */
   site?: string;
@@ -233,6 +233,7 @@ export interface DaemonCommand extends Partial<SlotPolicy> {
   chromeMethod?: string;
   chromeArgs?: unknown[];
   session?: string;
+  taskGroup?: string;
   requireExistingSession?: boolean;
   surface?: 'browser' | 'adapter';
   /** Adapter site session lifecycle. Persistent site sessions do not idle-expire. */
@@ -313,7 +314,7 @@ export interface DaemonResult {
 }
 
 export class BrowserCommandError extends Error {
-  constructor(message: string, readonly code?: string, readonly hint?: string) {
+  constructor(message: string, readonly code?: string, readonly hint?: string, readonly details?: unknown) {
     super(message);
     this.name = 'BrowserCommandError';
   }
@@ -413,6 +414,8 @@ async function sendCommandRaw(
       id,
       action,
       ...params,
+      ...(params.taskGroup === undefined && params.session && process.env.OPENCLI_GROUP?.trim()
+        ? { taskGroup: process.env.OPENCLI_GROUP.trim() } : {}),
       timeout: timeoutSeconds,
       deadlineAt,
       ...(contextId && { contextId }),
@@ -480,7 +483,7 @@ async function sendCommandRaw(
         continue;
       }
 
-      throw new BrowserCommandError(result.error ?? 'Daemon command failed', result.errorCode, result.errorHint);
+      throw new BrowserCommandError(result.error ?? 'Daemon command failed', result.errorCode, result.errorHint, result.data);
     } catch (err) {
       if (err instanceof BrowserCommandError || err instanceof BrowserConnectError || err instanceof SessionBusyError) throw err;
 
