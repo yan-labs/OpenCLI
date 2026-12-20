@@ -391,7 +391,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse): Promise
 
       const route = resolveExtensionConnection(
         typeof body.contextId === 'string' ? body.contextId : undefined,
-        typeof body.preferredContextId === 'string' ? body.preferredContextId : undefined,
+        !body.taskGroup && typeof body.preferredContextId === 'string' ? body.preferredContextId : undefined,
       );
       if (!route.connection) {
         jsonResponse(res, route.errorCode === 'profile_required' ? 409 : 503, {

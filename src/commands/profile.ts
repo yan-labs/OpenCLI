@@ -1,4 +1,5 @@
 import { Command } from 'commander';
+import { sendCommand } from '../browser/daemon-client.js';
 import { fetchDaemonStatus } from '../browser/daemon-transport.js';
 import { isDaemonStale } from '../browser/daemon-version.js';
 import { aliasForContextId, loadProfileConfig, renameProfile, setDefaultProfile } from '../browser/profile.js';
@@ -15,11 +16,18 @@ export function registerProfileCommands(program: Command): Command {
     const ids = new Set([...connected.map(p => p.contextId), ...Object.values(config.aliases), ...(config.defaultContextId ? [config.defaultContextId] : [])]);
     emitResult({
       daemonRunning: !!status, daemonStale: status ? isDaemonStale(status, PKG_VERSION) : false,
-      profiles: [...ids].map(contextId => ({
-contextId, alias: aliasForContextId(config, contextId),
-        default: contextId === config.defaultContextId, connected: connected.some(p => p.contextId === contextId),
-        extensionVersion: connected.find(p => p.contextId === contextId)?.extensionVersion
-}))
+      profiles: await Promise.all([...ids].map(async contextId => {
+        const online = connected.find(p => p.contextId === contextId);
+        const identity = online
+          ? await sendCommand('profile-identity', { contextId }).catch(() => undefined) as { googleEmail?: string } | undefined
+          : undefined;
+        return {
+          contextId, alias: aliasForContextId(config, contextId) ?? null,
+          default: contextId === config.defaultContextId, connected: !!online,
+          extensionVersion: online?.extensionVersion,
+          googleEmail: identity?.googleEmail ?? 'unknown',
+        };
+      })),
     });
   });
   profile.command('rename').argument('<contextId>').argument('<alias>').description('Assign a local alias')

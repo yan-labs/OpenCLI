@@ -12,15 +12,20 @@ Run `opencli doctor` when diagnosing a connection problem.
 
 ## Scope and results
 
-Page commands require `--session <name>`. Reuse that name across a task; different
-sessions isolate page work. `--profile <name>` selects a Chrome profile when needed.
-Options can follow command arguments:
+Choose a Chrome profile, open one task group for that profile, and use a distinct
+`--session <name>` for each page. Close the page before closing its group:
 
 ```sh
+opencli profile list
+export OPENCLI_PROFILE=work  # Replace work with the selected profile.
+opencli browser group open work-research
+export OPENCLI_GROUP=work-research
 opencli browser open https://example.com --session research
 opencli browser state --session research
 opencli browser click --role button --name Search --session research
 opencli browser close --session research
+opencli browser group close "$OPENCLI_GROUP"
+unset OPENCLI_GROUP
 ```
 
 Default output is one JSON value: `{ "ok": true, "data": ... }`.

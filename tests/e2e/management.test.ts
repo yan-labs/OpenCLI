@@ -57,10 +57,11 @@ describe('management commands E2E', () => {
   });
 
   // ── version ──
-  it('--version shows version number', async () => {
+  it('--version shows the package version', async () => {
     const { stdout, code } = await runCli(['--version']);
     expect(code).toBe(0);
-    expect(stdout.trim()).toMatch(/^\d+\.\d+\.\d+$/);
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+    expect(stdout.trim()).toBe(pkg.version);
   });
 
   // ── help ──

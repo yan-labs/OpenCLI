@@ -135,6 +135,7 @@ describe('site slot pool — real Chrome', () => {
   let base = '';
   let contextId = '';
   let skipReason = '';
+  const taskGroup = 'site-slots-chrome-smoke';
 
   beforeAll(async () => {
     if (await daemonStatus()) {
@@ -178,10 +179,18 @@ describe('site slot pool — real Chrome', () => {
       return;
     }
     await until(async () => (await daemonStatus())?.profiles?.some(p => p.contextId === contextId), 45_000, 'the test Chrome extension to connect');
+    const response = await fetch(`${DAEMON}/command`, {
+      method: 'POST',
+      headers: HEADERS,
+      body: JSON.stringify({ id: 'site-slots-group-open', contextId, action: 'group-open', taskGroup }),
+    });
+    expect(await response.json()).toMatchObject({ ok: true });
+    process.env.OPENCLI_GROUP = taskGroup;
     process.env.OPENCLI_SITE_SLOTS = 'slots-e2e:2';
   }, 90_000);
 
   afterAll(async () => {
+    delete process.env.OPENCLI_GROUP;
     delete process.env.OPENCLI_SITE_SLOTS;
     await kill(chrome);
     await kill(daemon);
@@ -216,7 +225,7 @@ describe('site slot pool — real Chrome', () => {
   const runInProcess = (token: string) => new Promise<{ search: string }>((resolve, reject) => {
     const child = spawn(process.execPath, ['--import', 'tsx/esm', path.join(ROOT, 'tests/e2e/fixtures/slot-probe-run.ts'), 'slots-e2e', `${base}/?run=${token}`, contextId], {
       cwd: ROOT,
-      env: { ...process.env, OPENCLI_SITE_SLOTS: 'slots-e2e:2' },
+      env: { ...process.env, OPENCLI_GROUP: taskGroup, OPENCLI_SITE_SLOTS: 'slots-e2e:2' },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let out = '';
@@ -240,7 +249,7 @@ describe('site slot pool — real Chrome', () => {
       const res = await (await fetch(`${DAEMON}/command`, {
         method: 'POST',
         headers: HEADERS,
-        body: JSON.stringify({ id: `t_${Math.random()}`, contextId, action: 'tabs', op: 'list', surface: 'adapter', siteSession: 'persistent', session: 'site:slots-e2e#0' }),
+        body: JSON.stringify({ id: `t_${Math.random()}`, contextId, taskGroup, action: 'tabs', op: 'list', surface: 'adapter', siteSession: 'persistent', session: 'site:slots-e2e#0' }),
       })).json() as { data: Array<{ active: boolean }> };
       return res.data[0]?.active;
     };

@@ -34,13 +34,18 @@ is distinct from an execution failure.
 ## Browser
 
 ```sh
+opencli profile list
+export OPENCLI_PROFILE=work
+export OPENCLI_GROUP=work-research
+opencli browser group open "$OPENCLI_GROUP"
 opencli browser open https://example.com --session research
 opencli browser state --session research
 opencli browser close --session research
+opencli browser group close "$OPENCLI_GROUP"
 opencli browser chrome describe
 ```
 
-Page commands use `--session`; native Chrome methods need no session. `--profile`
+Give each tab its own `--session`. Native Chrome reads need no group; native creation uses the current task group. `--profile`
 selects a connected Chrome profile. `profile list` discovers profiles and
 `profile use <name>` selects the default. Use `doctor` for connection diagnosis.
 See `opencli-browser` for interaction, API evidence and tab/group management.

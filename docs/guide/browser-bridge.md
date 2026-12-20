@@ -29,48 +29,27 @@ That's it! The daemon auto-starts when you run any browser command. No tokens, n
 opencli doctor            # Check extension + daemon connectivity
 ```
 
-## Tab Targeting
+## Task groups and sessions
 
-Browser commands require an explicit `--session <name>` option. Use the same session name for a multi-step flow, and use different names to isolate parallel work.
+Choose the Chrome identity with `profile list`. Open one group per task and identity, then use a distinct session for each tab in its dedicated window.
 
-```bash
-opencli browser --session baidu open https://www.baidu.com/
-opencli browser --session baidu tab list
-opencli browser --session baidu tab new https://www.baidu.com/
-opencli browser --session baidu eval --tab <targetId> 'document.title'
-opencli browser --session baidu tab select <targetId>
-opencli browser --session baidu get title
-opencli browser --session baidu tab close <targetId>
+```sh
+opencli profile list
+export OPENCLI_PROFILE=work
+export OPENCLI_GROUP=work-research
+opencli browser group open "$OPENCLI_GROUP"
+opencli browser --session overview open https://example.com/
+opencli browser --session details tab new https://example.org/
+opencli browser --session overview tab list
+opencli browser --session details get title
+opencli browser --session details close
+opencli browser --session overview close
+opencli browser group close "$OPENCLI_GROUP"
 ```
 
-Key rules:
+`open`, `tab new`, and `tab list` expose the session's target ID. Use `--tab <targetId>` or `tab select <targetId>` with the session that owns the target. The group stays open between commands. If `group close` returns `group_has_tabs`, use the listed sessions or numeric Chrome tab IDs to close the remaining pages and retry. Popups that Chrome cannot move into the group window still count.
 
-- `opencli browser --session <session> open <url>` and `opencli browser --session <session> tab new [url]` return a `targetId`.
-- `opencli browser --session <session> tab list` prints the `targetId` values of tabs that already exist.
-- `--tab <targetId>` routes a single browser command to that specific tab.
-- `tab new` creates a new tab but does not change the default browser target.
-- `tab select <targetId>` makes that tab the default target for later untargeted `opencli browser ...` commands.
-- `tab close <targetId>` removes the tab; if it was the current default target, the stored default is cleared.
-
-## Session Lifecycle
-
-Use a stable session name when you want multiple `opencli browser` commands to keep operating on the same page:
-
-```bash
-opencli browser --session my-session open https://example.com
-opencli browser --session my-session state
-opencli browser --session my-session extract "main"
-```
-
-Owned browser sessions use an interactive tab lease with a 10-minute idle timeout. Release it explicitly when done:
-
-```bash
-opencli browser --session my-session close
-```
-
-Use `opencli browser --session <session> bind` when you want to attach OpenCLI to a Chrome tab you already opened manually. Bound sessions do not have the owned-session idle close timer; they stay attached until `unbind`, tab close, window close, or daemon restart. For owned sessions, use `--window foreground` to watch OpenCLI work in a visible automation window, or `--window background` to keep that automation window out of the way.
-
-The `OpenCLI Browser` and `OpenCLI Adapter` tab groups are extension-managed automation containers; avoid putting your own long-lived tabs in them or renaming them. When the last interactive lease is released in a single-tab window, its placeholder becomes an OpenCLI idle page. That marked idle window can be recovered after a browser restart or extension update. Recovery never relies on a group title or color; it leaves older unmarked windows, windows with content or additional tabs, and ambiguous duplicate markers untouched. Active page/session restoration is not supported by this mechanism.
+To attach to a tab you opened manually, use `opencli browser --session <session> bind` outside a task group. The attachment lasts until you unbind or the tab closes.
 
 ## Native Chrome management
 
@@ -87,15 +66,18 @@ opencli browser chrome call tabs.ungroup '[[123,456]]'
 
 Replace the example IDs with **numeric Chrome IDs** returned by the native queries, not the `targetId` strings used by page commands. Arguments are a JSON array of positional arguments. The success envelope contains native Chrome values in `data`; methods returning nothing return `null`.
 
-`describe` lists the supported browser-management methods. For a method it returns its signature, availability, current permissions and official reference URL. These commands use the selected `--profile` and do not attach a page. Native-created tabs and windows persist after the CLI exits. Mutations affecting an active OpenCLI session or its managed group return `managed_resource_conflict`.
+`describe` lists the supported browser-management methods. For a method it returns its signature, availability, current permissions and official reference URL. These commands use the selected `--profile` and do not attach a page. Native creation (`tabs.create`, `tabs.duplicate`, and `windows.create`) requires `OPENCLI_GROUP`. Chrome puts the pages in the task window when it can. `windows.create` returns the destination window. Close native-created pages before closing the group. Mutations affecting an active OpenCLI session or its managed group return `managed_resource_conflict`.
 
 ## API discovery
 
 ```bash
+opencli browser group open "$OPENCLI_GROUP"  # Use the profile and group settings above.
 opencli browser --session research open https://example.com
 opencli browser --session research network --static
 # Follow a returned request key to inspect its captured response:
 opencli browser --session research network --detail '<key>'
+opencli browser --session research close
+opencli browser group close "$OPENCLI_GROUP"
 ```
 
 `network` summarizes captured API requests; `--static` also parses loaded JavaScript with an AST scanner. Each candidate includes method, URL, parameter names and evidence (`network`, `static`, or `network+static`). Script locations and request keys link back to the evidence. Unresolved expressions appear as `EXPR`; they are not guessed into observed routes.

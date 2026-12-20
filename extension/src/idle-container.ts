@@ -1,46 +1,23 @@
-// Only an idle, single-tab window is recoverable without claiming restored user
-// content. The token is rotated whenever a new placeholder is issued and consumed
-// before reuse. A saved group containing an older marker is not ownership evidence.
+// Older extensions persisted one marker per profile. Its exact URL is the only
+// durable evidence that a restored idle page belongs to OpenCLI.
 const KEY = 'opencli_idle_interactive_v1';
-const PAGE = 'idle.html';
 
-export async function idlePlaceholderUrl(): Promise<string | null> {
+export async function removeIdleInteractivePlaceholder(isLeased: (tabId: number) => boolean): Promise<void> {
   const data = await chrome.storage.local.get(KEY);
   const token = data[KEY];
-  return typeof token === 'string' && /^[a-f0-9-]{36}$/.test(token)
-    ? `${chrome.runtime.getURL(PAGE)}#${token}` : null;
-}
-
-export async function parkIdleInteractiveTab(tabId: number, windowId: number): Promise<string | null> {
-  const tabs = await chrome.tabs.query({ windowId });
-  if (tabs.length !== 1 || tabs[0].id !== tabId) return null;
-  const token = crypto.randomUUID();
-  await chrome.storage.local.set({ [KEY]: token });
-  return `${chrome.runtime.getURL(PAGE)}#${token}`;
-}
-
-export async function consumeIdlePlaceholder(tab: chrome.tabs.Tab): Promise<void> {
-  const url = await idlePlaceholderUrl();
-  if (url && tab.url === url) {
-    // A user may have begun navigating this tab since candidate discovery.
-    if (tab.pendingUrl && tab.pendingUrl !== url) throw new Error('Idle OpenCLI tab is being navigated; retry the command.');
-    await chrome.storage.local.remove(KEY);
-  }
-}
-
-export async function findIdleInteractiveGroup(reservedTabs: Set<number>): Promise<chrome.tabGroups.TabGroup | null> {
-  const url = await idlePlaceholderUrl();
-  if (!url) return null;
-  const tabs = (await chrome.tabs.query({})).filter(tab => tab.url === url && !tab.pendingUrl);
-  // Duplicate restored markers are ambiguous. Never pick a window by numeric ID.
-  if (tabs.length !== 1) return null;
-  const tab = tabs[0];
-  if (tab.id === undefined || reservedTabs.has(tab.id) || tab.incognito ||
-      tab.groupId === undefined || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) return null;
+  if (typeof token !== 'string' || !/^[a-f0-9-]{36}$/.test(token)) return;
+  const url = `${chrome.runtime.getURL('idle.html')}#${token}`;
+  const matches = (await chrome.tabs.query({})).filter(tab => tab.url === url);
+  // A duplicated marker may have been restored from a saved group.
+  if (matches.length !== 1) return;
+  const tab = matches[0];
+  if (tab.id === undefined || tab.incognito || tab.pendingUrl || isLeased(tab.id)) return;
   const window = await chrome.windows.get(tab.windowId);
-  if (window.incognito || window.type !== 'normal') return null;
-  const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
-  if (windowTabs.length !== 1 || windowTabs[0].id !== tab.id || windowTabs[0].url !== url || windowTabs[0].pendingUrl) return null;
-  const group = await chrome.tabGroups.get(tab.groupId);
-  return group.windowId === tab.windowId ? group : null;
+  if (window.incognito || window.type !== 'normal') return;
+  const [current, ...others] = await chrome.tabs.query({ windowId: tab.windowId });
+  if (others.length || current?.id !== tab.id || current.url !== url || current.pendingUrl || isLeased(tab.id)) return;
+
+  // Remove only the marker so a tab added during the sweep survives.
+  await chrome.tabs.remove(tab.id);
+  await chrome.storage.local.remove(KEY);
 }

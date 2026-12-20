@@ -24,7 +24,12 @@ describe('native Chrome management', () => {
     await expect(call('runtime.sendMessage',[])).rejects.toMatchObject({code:'unsupported_chrome_method'});
   });
   it('creates and edits ordinary groups with native IDs, preserving the receiver', async () => {
-    expect(await call('tabs.create',[{url:'about:blank'}])).toEqual({id:12});
+    await expect(call('tabs.create', [{ url: 'about:blank' }])).rejects.toMatchObject({ code: 'group_required' });
+    const adopt = vi.fn(async id => ({ id, windowId: 30 }) as chrome.tabs.Tab);
+    expect(await callChrome('tabs.create', [{ url: 'about:blank' }], protectedTabs, protectedGroups, {
+      windowId: 30, adopt,
+    })).toMatchObject({ id: 12, windowId: 30 });
+    expect(adopt).toHaveBeenCalledWith(12);
     expect(await call('tabs.group',[{tabIds:[1,2]}])).toBe(30);
     expect(await call('tabGroups.update',[30,{title:'Research',color:'blue'}])).toEqual({id:30,title:'Research',color:'blue'});
     expect(await call('tabs.ungroup',[[1,2]])).toBe(null);
@@ -46,4 +51,26 @@ describe('native Chrome management', () => {
     await expect(call('tabs.group',[{tabIds:[1]}])).rejects.toMatchObject({code:'chrome_api_error'});
     expect(api.tabs.group).toHaveBeenCalledTimes(1);
   });
+});
+
+it.each([true, false])('verifies native window disappearance after force-close (closed=%s)', async closes => {
+  let open = true;
+  api.tabs.query.mockImplementation(async () => open ? [{ id: 42, groupId: -1 }] : []);
+  api.windows.getAll = vi.fn(async () => open ? [{ id: 12 }] : []);
+  api.debugger = {
+    attach: vi.fn(), detach: vi.fn(),
+    onEvent: { addListener: vi.fn(), removeListener: vi.fn() },
+    sendCommand: vi.fn(async (_, method: string) => {
+      if (method === 'Target.closeTarget' && closes) open = false;
+    }),
+  };
+  const result = call('windows.remove', [12]);
+  if (closes) {
+    await expect(result).resolves.toBeNull();
+    expect(api.windows.remove).not.toHaveBeenCalled();
+  } else {
+    await expect(result).rejects.toMatchObject({ code: 'chrome_api_error', message: expect.stringContaining('still open') });
+    expect(api.windows.remove).toHaveBeenCalledWith(12);
+  }
+  expect(api.debugger.sendCommand).toHaveBeenCalledWith({ tabId: 42 }, 'Target.closeTarget', {});
 });

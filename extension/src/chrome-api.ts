@@ -1,3 +1,5 @@
+import { removeBrowserTab, removeBrowserWindow } from './tab-close';
+
 /** Native browser management. Calls use Chrome IDs and do not acquire page leases. */
 export const CHROME_METHODS = {
   'tabs.query': '(queryInfo: object) => Tab[]',
@@ -25,6 +27,10 @@ export class ChromeApiError extends Error {
 }
 export const nativeError = (code: string, message: string) => new ChromeApiError(code, message);
 const READ = new Set(['tabs.query', 'tabs.get', 'tabGroups.query', 'tabGroups.get', 'windows.get', 'windows.getAll']);
+export function createsChromePages(method: string): boolean {
+  return ['tabs.create', 'tabs.duplicate', 'windows.create'].includes(method);
+}
+
 function resolve(method: string) {
   if (!Object.hasOwn(CHROME_METHODS, method)) throw nativeError('unsupported_chrome_method', `Unsupported Chrome method ${method}. Use chrome describe to list browser-management methods.`);
   const [namespace, name] = method.split('.');
@@ -32,7 +38,7 @@ function resolve(method: string) {
   return { receiver, fn: receiver?.[name], namespace, name };
 }
 export async function describeChrome(method?: string) {
-  if (!method) return { methods: Object.keys(CHROME_METHODS), ids: 'Use numeric Chrome IDs from tabs.query/tabGroups.query/windows.getAll, not page targetIds.', lifecycle: 'Native-created tabs and windows are user-managed and persist after the CLI exits.' };
+  if (!method) return { methods: Object.keys(CHROME_METHODS), ids: 'Use numeric Chrome IDs from tabs.query/tabGroups.query/windows.getAll, not page targetIds.', lifecycle: 'Native-created pages belong to a task group. Close them before closing the group.' };
   const { fn, namespace, name } = resolve(method);
   return {
     method, signature: CHROME_METHODS[method as keyof typeof CHROME_METHODS], available: typeof fn === 'function',
@@ -42,7 +48,8 @@ export async function describeChrome(method?: string) {
   };
 }
 
-export async function callChrome(method: string, args: unknown[], protectedTabs: Set<number>, protectedGroups: Set<number>) {
+export async function callChrome(method: string, args: unknown[], protectedTabs: Set<number>, protectedGroups: Set<number>,
+  task?: { windowId: number; adopt: (tabId: number) => Promise<chrome.tabs.Tab> }) {
   const { receiver, fn } = resolve(method);
   if (!Array.isArray(args)) throw nativeError('invalid_args', 'Chrome args must be an array of positional arguments.');
   if (typeof fn !== 'function') throw nativeError('chrome_api_unavailable', `chrome.${method} is unavailable.`);
@@ -71,6 +78,37 @@ export async function callChrome(method: string, args: unknown[], protectedTabs:
       else if (method === 'windows.create' && first?.tabId !== undefined) tabs = [await chrome.tabs.get(first.tabId)];
       if (tabs.some(t => protectedTabs.has(t.id!) || protectedGroups.has(t.groupId))) {
         throw nativeError('managed_resource_conflict', 'The operation touches an active OpenCLI session. Finish that session before reorganizing its tabs.');
+      }
+      if (createsChromePages(method) && !task) {
+        throw nativeError('group_required', 'Open a Chrome task group before creating native pages.');
+      }
+      if (method === 'windows.remove') {
+        await removeBrowserWindow(first, tabs);
+        return null;
+      }
+      if (method === 'tabs.remove') {
+        await Promise.all(tabs.map(tab => removeBrowserTab(tab.id!, true)));
+        return null;
+      }
+      if (task && method === 'tabs.create') {
+        const tab = await chrome.tabs.create({ ...first, pinned: false, windowId: task.windowId });
+        return task.adopt(tab.id!);
+      }
+      if (task && method === 'tabs.duplicate') {
+        const tab = await chrome.tabs.duplicate(first);
+        if (tab?.id === undefined) throw new Error('Chrome did not return the duplicated tab.');
+        return task.adopt(tab.id);
+      }
+      if (task && method === 'windows.create') {
+        const window = await chrome.windows.create(first as chrome.windows.CreateData);
+        if (window?.id === undefined) throw new Error('Chrome did not return the created window.');
+        const createdTabs = window.tabs ?? await chrome.tabs.query({ windowId: window.id });
+        const adopted = [];
+        for (const tab of createdTabs) {
+          if (tab.id !== undefined) adopted.push(await task.adopt(tab.id));
+        }
+        const remainingWindow = adopted.some(tab => tab.windowId === window.id);
+        return chrome.windows.get(remainingWindow ? window.id : task.windowId, { populate: true });
       }
     }
     return await Reflect.apply(fn, receiver, args) ?? null;

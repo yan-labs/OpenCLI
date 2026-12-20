@@ -1,4 +1,5 @@
-import { Command, InvalidArgumentError } from 'commander';
+import { fetchDaemonStatus } from '../browser/daemon-transport.js';
+import { Command, InvalidArgumentError, Option } from 'commander';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -11,7 +12,7 @@ import { DEFAULT_TTL_MS, findEntry, loadNetworkCache, saveNetworkCache, type Cac
 import { NETWORK_INTERCEPTOR_JS } from '../browser/network-interceptor.js';
 import { assignKeys } from '../browser/network-key.js';
 import { sanitizeCapturedRequest, sanitizeCapturedUrl, type SafeNetworkRequest } from '../browser/network-request.js';
-import { profileRouteParams, resolveProfileSelection, type ProfileSelection } from '../browser/profile.js';
+import { aliasForContextId, loadProfileConfig, profileRouteParams, resolveProfileSelection, type ProfileSelection } from '../browser/profile.js';
 import { parseFilter, shapeMatchesFilter } from '../browser/shape-filter.js';
 import { inferShape } from '../browser/shape.js';
 import { TargetError, type TargetErrorCode } from '../browser/target-errors.js';
@@ -248,7 +249,9 @@ async function resolveBrowserTargetInSession(
 }
 
 function getBrowserScope(session: string, contextId?: string): string {
-  return contextId ? `${contextId}:${session}` : session;
+  const group = process.env.OPENCLI_GROUP?.trim();
+  const scopedSession = group ? `${encodeURIComponent(group)}:${session}` : session;
+  return contextId ? `${contextId}:${scopedSession}` : scopedSession;
 }
 
 async function resolveStoredBrowserTarget(page: import('../types.js').IPage, scope: string): Promise<string | undefined> {
@@ -832,7 +835,10 @@ export function registerBrowserCommands(program: Command): Command {
       if (!Array.isArray(chromeArgs)) throw Object.assign(new Error('Chrome arguments must be a JSON array.'), { code: 'invalid_args' });
       const result = await sendCommand(mode, {
         surface: 'browser',
-        ...profileRouteParams(getBrowserProfileSelection(command)), chromeMethod: method, chromeArgs
+        ...profileRouteParams(getBrowserProfileSelection(command)),
+        ...(['tabs.create', 'tabs.duplicate', 'windows.create'].includes(method ?? '') &&
+          { taskGroup: process.env.OPENCLI_GROUP?.trim() }),
+        chromeMethod: method, chromeArgs
       });
       emitResult(result);
     } catch (error) {
@@ -842,7 +848,7 @@ export function registerBrowserCommands(program: Command): Command {
   });
   nativeChrome.command('describe').argument('[method]').description('List supported methods or inspect signature and live permissions').action(nativeAction('chrome-describe'));
   nativeChrome.command('call').argument('<method>').argument('[args]', 'JSON array of native positional arguments', '[]')
-    .description('Call a Chrome browser-management method; created resources persist').action(nativeAction('chrome-call'));
+    .description('Call a Chrome browser-management method; page creation requires a task group').action(nativeAction('chrome-call'));
 
   // ── Find (structured CSS query, agent-native) ──
   //
@@ -2154,22 +2160,80 @@ export function registerBrowserCommands(program: Command): Command {
       emitResult(envelope);
     }));
 
+  const groups = browser.command('group').description('Manage the dedicated Chrome group for a task');
+  for (const operation of ['open', 'status', 'close'] as const) {
+    groups.command(`${operation} <name>`)
+      .description({ open: 'Create a task group and its window', status: 'List tabs remaining in a task group', close: 'Close a task group after its tabs are closed' }[operation])
+      .action(browserLifecycle(async (name: string, _options: unknown, command: Command) => {
+        try {
+          const selection = getBrowserProfileSelection(command);
+          const config = loadProfileConfig();
+          const route = selection?.source === 'explicit' ? profileRouteParams(selection) : {};
+          if (operation === 'status' && !route.contextId) {
+            const live = (await fetchDaemonStatus())?.profiles ?? [];
+            if (live.length > 1) {
+              const profiles = await Promise.all(live.map(async ({ contextId }) => {
+                const profileAlias = aliasForContextId(config, contextId) ?? null;
+                try {
+                  const status = await sendCommand('group-status', { taskGroup: name, contextId });
+                  return { contextId, profileAlias, ok: true, status };
+                } catch (error) {
+                  const err = error as { code?: string; message?: string };
+                  return { contextId, profileAlias, ok: false, error: { code: err.code, message: err.message } };
+                }
+              }));
+              emitResult({ name, profiles });
+              return;
+            }
+          }
+          const result = await sendCommand(`group-${operation}`, { taskGroup: name, ...route }) as Record<string, unknown>;
+          const contextId = typeof result.contextId === 'string' ? result.contextId : route.contextId;
+          emitResult({ ...result, profileAlias: contextId ? aliasForContextId(config, contextId) ?? null : null });
+        } catch (err) {
+          emitFailure(err);
+        }
+      }));
+  }
+
   // ── Session ──
   browser.command('sessions').description('List live browser leases in the selected profile')
-    .action(async (options, command: Command) => {
-      const profile = getBrowserProfileSelection(command);
-      emitResult(await sendCommand('sessions', profileRouteParams(profile)));
-    });
+    .action(browserLifecycle(async (_options, command: Command) => {
+      try {
+        const profile = getBrowserProfileSelection(command);
+        const config = loadProfileConfig();
+        const live = profile?.source === 'explicit' ? [{ contextId: profile.contextId }] : (await fetchDaemonStatus())?.profiles ?? [];
+        if (!live.length) {
+          emitResult(await sendCommand('sessions'));
+          return;
+        }
+        const entries = await Promise.all(live.map(async ({ contextId }) => {
+          const list = await sendCommand('sessions', { contextId }) as Record<string, unknown>[];
+          return list.map(lease => ({ ...lease, contextId, profileAlias: aliasForContextId(config, contextId) ?? null }));
+        }));
+        emitResult(entries.flat());
+      } catch (err) {
+        emitFailure(err);
+      }
+    }));
 
-  browser.command('close').description('Release the current browser session tab lease')
-    .action(browserAction(async (page) => {
-      await page.closeWindow?.();
-      emitResult('Browser session tab lease released');
+  browser.command('close').description('Release the current session tab lease')
+    .addOption(new Option('--surface <surface>', 'Session surface').choices(['browser', 'adapter']).default('browser'))
+    .action(browserLifecycle(async (options: { surface: 'browser' | 'adapter' }, command: Command) => {
+      try {
+        const session = getBrowserSession(command);
+        const profile = getBrowserProfileSelection(command);
+        emitResult(await sendCommand('close-window', {
+          session, surface: options.surface, ...profileRouteParams(profile),
+        }));
+        saveBrowserTargetState(undefined, getBrowserScope(session, profile?.contextId));
+      } catch (err) {
+        emitFailure(err);
+      }
     }));
 
 
   function addScopeOptions(command: Command, native = false): void {
-    native ||= command.name() === 'chrome';
+    native ||= command.name() === 'chrome' || command.name() === 'group';
     if (!command.commands.length) {
       if (!native) {
         command.option('--session <name>', 'Required page session');

@@ -109,6 +109,78 @@ async function dedicatedBounds(occupied) {
   return dedicatedTile(area, Math.max(onDisplay, grid.cols * grid.rows));
 }
 
+const DIALOG_TIMEOUT_MS = 500;
+const CLOSE_TIMEOUT_MS = 2e3;
+function within(operation, timeout) {
+  let timer;
+  return Promise.race([
+    operation,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Chrome tab cleanup timed out.")), timeout);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+async function removeBrowserTab(tabId, verify = false) {
+  const target = { tabId };
+  const debuggerApi = chrome.debugger;
+  const handleDialog = (sender, method, params) => {
+    if (sender.tabId !== tabId || method !== "Page.javascriptDialogOpening") return;
+    const accept = params?.type === "beforeunload";
+    void Promise.resolve(debuggerApi.sendCommand(target, "Page.handleJavaScriptDialog", { accept })).catch(() => {
+    });
+  };
+  debuggerApi.onEvent.addListener(handleDialog);
+  try {
+    await within(Promise.resolve(debuggerApi.attach(target, "1.3")), DIALOG_TIMEOUT_MS).catch(() => {
+    });
+    await within(Promise.resolve(debuggerApi.sendCommand(target, "Page.enable")), DIALOG_TIMEOUT_MS).catch(() => {
+    });
+    await within(
+      Promise.resolve(debuggerApi.sendCommand(target, "Page.handleJavaScriptDialog", { accept: true })),
+      DIALOG_TIMEOUT_MS
+    ).catch(() => {
+    });
+    try {
+      await within(chrome.tabs.remove(tabId), CLOSE_TIMEOUT_MS);
+      if (!verify || !await tabExists(tabId)) return;
+    } catch (err) {
+      if (!verify && (!(err instanceof Error) || !err.message.includes("cleanup timed out"))) throw err;
+      if (verify && !await tabExists(tabId)) return;
+    }
+    await within(
+      Promise.resolve(debuggerApi.sendCommand(target, "Page.handleJavaScriptDialog", { accept: true })),
+      DIALOG_TIMEOUT_MS
+    ).catch(() => {
+    });
+    if (verify) {
+      await within(Promise.resolve(debuggerApi.sendCommand(target, "Target.closeTarget", {})), DIALOG_TIMEOUT_MS).catch(() => {
+      });
+      if (!await tabExists(tabId)) return;
+    }
+    await within(chrome.tabs.remove(tabId), CLOSE_TIMEOUT_MS);
+    if (verify && await tabExists(tabId)) throw new Error("The Chrome tab is still open.");
+  } finally {
+    debuggerApi.onEvent.removeListener?.(handleDialog);
+    void Promise.resolve(debuggerApi.detach(target)).catch(() => {
+    });
+  }
+}
+async function tabExists(tabId) {
+  const tabs = await within(chrome.tabs.query({}), DIALOG_TIMEOUT_MS);
+  return tabs.some((tab) => tab.id === tabId);
+}
+async function windowExists(windowId) {
+  const windows = await within(chrome.windows.getAll(), DIALOG_TIMEOUT_MS);
+  return windows.some((window) => window.id === windowId);
+}
+async function removeBrowserWindow(windowId, tabs) {
+  await Promise.allSettled(tabs.flatMap((tab) => tab.id === void 0 ? [] : [removeBrowserTab(tab.id, true)]));
+  if (!await windowExists(windowId)) return;
+  await within(chrome.windows.remove(windowId), CLOSE_TIMEOUT_MS).catch(() => {
+  });
+  if (await windowExists(windowId)) throw new Error("The Chrome window is still open.");
+}
+
 const CHROME_METHODS = {
   "tabs.query": "(queryInfo: object) => Tab[]",
   "tabs.get": "(tabId: number) => Tab",
@@ -138,6 +210,9 @@ class ChromeApiError extends Error {
 }
 const nativeError = (code, message) => new ChromeApiError(code, message);
 const READ = /* @__PURE__ */ new Set(["tabs.query", "tabs.get", "tabGroups.query", "tabGroups.get", "windows.get", "windows.getAll"]);
+function createsChromePages(method) {
+  return ["tabs.create", "tabs.duplicate", "windows.create"].includes(method);
+}
 function resolve(method) {
   if (!Object.hasOwn(CHROME_METHODS, method)) throw nativeError("unsupported_chrome_method", `Unsupported Chrome method ${method}. Use chrome describe to list browser-management methods.`);
   const [namespace, name] = method.split(".");
@@ -145,7 +220,7 @@ function resolve(method) {
   return { receiver, fn: receiver?.[name], namespace, name };
 }
 async function describeChrome(method) {
-  if (!method) return { methods: Object.keys(CHROME_METHODS), ids: "Use numeric Chrome IDs from tabs.query/tabGroups.query/windows.getAll, not page targetIds.", lifecycle: "Native-created tabs and windows are user-managed and persist after the CLI exits." };
+  if (!method) return { methods: Object.keys(CHROME_METHODS), ids: "Use numeric Chrome IDs from tabs.query/tabGroups.query/windows.getAll, not page targetIds.", lifecycle: "Native-created pages belong to a task group. Close them before closing the group." };
   const { fn, namespace, name } = resolve(method);
   return {
     method,
@@ -158,7 +233,7 @@ async function describeChrome(method) {
     ...namespace === "tabGroups" ? { colors: ["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"] } : {}
   };
 }
-async function callChrome(method, args, protectedTabs, protectedGroups) {
+async function callChrome(method, args, protectedTabs, protectedGroups, task) {
   const { receiver, fn } = resolve(method);
   if (!Array.isArray(args)) throw nativeError("invalid_args", "Chrome args must be an array of positional arguments.");
   if (typeof fn !== "function") throw nativeError("chrome_api_unavailable", `chrome.${method} is unavailable.`);
@@ -188,6 +263,37 @@ async function callChrome(method, args, protectedTabs, protectedGroups) {
       if (tabs.some((t) => protectedTabs.has(t.id) || protectedGroups.has(t.groupId))) {
         throw nativeError("managed_resource_conflict", "The operation touches an active OpenCLI session. Finish that session before reorganizing its tabs.");
       }
+      if (createsChromePages(method) && !task) {
+        throw nativeError("group_required", "Open a Chrome task group before creating native pages.");
+      }
+      if (method === "windows.remove") {
+        await removeBrowserWindow(first, tabs);
+        return null;
+      }
+      if (method === "tabs.remove") {
+        await Promise.all(tabs.map((tab) => removeBrowserTab(tab.id, true)));
+        return null;
+      }
+      if (task && method === "tabs.create") {
+        const tab = await chrome.tabs.create({ ...first, pinned: false, windowId: task.windowId });
+        return task.adopt(tab.id);
+      }
+      if (task && method === "tabs.duplicate") {
+        const tab = await chrome.tabs.duplicate(first);
+        if (tab?.id === void 0) throw new Error("Chrome did not return the duplicated tab.");
+        return task.adopt(tab.id);
+      }
+      if (task && method === "windows.create") {
+        const window = await chrome.windows.create(first);
+        if (window?.id === void 0) throw new Error("Chrome did not return the created window.");
+        const createdTabs = window.tabs ?? await chrome.tabs.query({ windowId: window.id });
+        const adopted = [];
+        for (const tab of createdTabs) {
+          if (tab.id !== void 0) adopted.push(await task.adopt(tab.id));
+        }
+        const remainingWindow = adopted.some((tab) => tab.windowId === window.id);
+        return chrome.windows.get(remainingWindow ? window.id : task.windowId, { populate: true });
+      }
     }
     return await Reflect.apply(fn, receiver, args) ?? null;
   } catch (error) {
@@ -201,40 +307,66 @@ const DAEMON_HOST = "127.0.0.1";
 const DAEMON_WS_URL = `ws://${DAEMON_HOST}:${DAEMON_PORT}/ext`;
 const DAEMON_PING_URL = `http://${DAEMON_HOST}:${DAEMON_PORT}/ping`;
 
-const KEY = "opencli_idle_interactive_v1";
-const PAGE = "idle.html";
-async function idlePlaceholderUrl() {
-  const data = await chrome.storage.local.get(KEY);
-  const token = data[KEY];
-  return typeof token === "string" && /^[a-f0-9-]{36}$/.test(token) ? `${chrome.runtime.getURL(PAGE)}#${token}` : null;
-}
-async function parkIdleInteractiveTab(tabId, windowId) {
-  const tabs = await chrome.tabs.query({ windowId });
-  if (tabs.length !== 1 || tabs[0].id !== tabId) return null;
-  const token = crypto.randomUUID();
-  await chrome.storage.local.set({ [KEY]: token });
-  return `${chrome.runtime.getURL(PAGE)}#${token}`;
-}
-async function consumeIdlePlaceholder(tab) {
-  const url = await idlePlaceholderUrl();
-  if (url && tab.url === url) {
-    if (tab.pendingUrl && tab.pendingUrl !== url) throw new Error("Idle OpenCLI tab is being navigated; retry the command.");
-    await chrome.storage.local.remove(KEY);
-  }
-}
-async function findIdleInteractiveGroup(reservedTabs) {
-  const url = await idlePlaceholderUrl();
-  if (!url) return null;
-  const tabs = (await chrome.tabs.query({})).filter((tab2) => tab2.url === url && !tab2.pendingUrl);
-  if (tabs.length !== 1) return null;
-  const tab = tabs[0];
-  if (tab.id === void 0 || reservedTabs.has(tab.id) || tab.incognito || tab.groupId === void 0 || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) return null;
+const KEY$1 = "opencli_idle_interactive_v1";
+async function removeIdleInteractivePlaceholder(isLeased) {
+  const data = await chrome.storage.local.get(KEY$1);
+  const token = data[KEY$1];
+  if (typeof token !== "string" || !/^[a-f0-9-]{36}$/.test(token)) return;
+  const url = `${chrome.runtime.getURL("idle.html")}#${token}`;
+  const matches = (await chrome.tabs.query({})).filter((tab2) => tab2.url === url);
+  if (matches.length !== 1) return;
+  const tab = matches[0];
+  if (tab.id === void 0 || tab.incognito || tab.pendingUrl || isLeased(tab.id)) return;
   const window = await chrome.windows.get(tab.windowId);
-  if (window.incognito || window.type !== "normal") return null;
-  const windowTabs = await chrome.tabs.query({ windowId: tab.windowId });
-  if (windowTabs.length !== 1 || windowTabs[0].id !== tab.id || windowTabs[0].url !== url || windowTabs[0].pendingUrl) return null;
-  const group = await chrome.tabGroups.get(tab.groupId);
-  return group.windowId === tab.windowId ? group : null;
+  if (window.incognito || window.type !== "normal") return;
+  const [current, ...others] = await chrome.tabs.query({ windowId: tab.windowId });
+  if (others.length || current?.id !== tab.id || current.url !== url || current.pendingUrl || isLeased(tab.id)) return;
+  await chrome.tabs.remove(tab.id);
+  await chrome.storage.local.remove(KEY$1);
+}
+
+const KEY = "opencli_task_group_markers_v1";
+async function markers() {
+  const data = await chrome.storage.local.get(KEY);
+  return data[KEY] ?? {};
+}
+function markerUrl(token) {
+  return `${chrome.runtime.getURL("idle.html")}#task-${token}`;
+}
+async function saveTaskMarker(name, token) {
+  await chrome.storage.local.set({ [KEY]: { ...await markers(), [name]: token } });
+}
+async function forgetTaskMarker(name) {
+  const all = await markers();
+  delete all[name];
+  await chrome.storage.local.set({ [KEY]: all });
+}
+async function findMarker(token) {
+  if (!/^[a-f0-9-]{36}$/.test(token)) return;
+  const matches = (await chrome.tabs.query({})).filter((tab) => tab.url === markerUrl(token));
+  if (matches.length !== 1 || matches[0].pendingUrl || matches[0].incognito) return;
+  return matches[0];
+}
+async function findTaskGroup(name) {
+  const token = (await markers())[name];
+  if (typeof token !== "string") return;
+  const tab = await findMarker(token);
+  if (tab?.id === void 0 || tab.groupId === void 0 || tab.groupId === chrome.tabGroups.TAB_GROUP_ID_NONE) return;
+  return { windowId: tab.windowId, groupId: tab.groupId, anchorId: tab.id };
+}
+async function sweepTaskMarkers(liveGroups, reservedTabs) {
+  for (const [name, token] of Object.entries(await markers())) {
+    if (liveGroups.has(name)) continue;
+    const tab = await findMarker(token);
+    if (tab?.id === void 0 || reservedTabs.has(tab.id)) continue;
+    const window = await chrome.windows.get(tab.windowId);
+    if (window.type !== "normal" || window.incognito) continue;
+    const tabs = await chrome.tabs.query({ windowId: tab.windowId });
+    if (tabs.length === 1 && tabs[0].id === tab.id && tabs[0].url === markerUrl(token) && !tabs[0].pendingUrl) {
+      await chrome.tabs.remove(tab.id);
+      await forgetTaskMarker(name);
+    }
+  }
 }
 
 const attached = /* @__PURE__ */ new Set();
@@ -1229,6 +1361,8 @@ function scheduleReconnect() {
   }, delay);
 }
 const automationSessions = /* @__PURE__ */ new Map();
+const liveTaskGroups = /* @__PURE__ */ new Set();
+const taskChildTabs = /* @__PURE__ */ new Map();
 const IDLE_TIMEOUT_DEFAULT = 3e4;
 const IDLE_TIMEOUT_INTERACTIVE = 6e5;
 const IDLE_TIMEOUT_NONE = -1;
@@ -1263,7 +1397,8 @@ const activeCommandCounts = /* @__PURE__ */ new Map();
 const closingLeases = /* @__PURE__ */ new Set();
 const closingTabs = /* @__PURE__ */ new Set();
 const LEASE_KEY_SEPARATOR = "\0";
-function getLeaseKey(session, surface) {
+function getLeaseKey(session, surface, group) {
+  if (group) return [surface, encodeURIComponent(session), encodeURIComponent(group)].join(LEASE_KEY_SEPARATOR);
   return `${surface}${LEASE_KEY_SEPARATOR}${encodeURIComponent(session)}`;
 }
 function getSessionName(session) {
@@ -1282,13 +1417,24 @@ function getSurfaceFromKey(key) {
   return key.split(LEASE_KEY_SEPARATOR, 1)[0] === "adapter" ? "adapter" : "browser";
 }
 function getSessionFromKey(key) {
-  const idx = key.indexOf(LEASE_KEY_SEPARATOR);
-  if (idx === -1) return key;
+  const encoded = key.split(LEASE_KEY_SEPARATOR)[1];
+  if (encoded === void 0) return key;
   try {
-    return decodeURIComponent(key.slice(idx + 1));
+    return decodeURIComponent(encoded);
   } catch {
-    return key.slice(idx + 1);
+    return encoded;
   }
+}
+function getTaskGroupFromKey(key) {
+  const encoded = key.split(LEASE_KEY_SEPARATOR)[2];
+  return encoded === void 0 ? void 0 : decodeURIComponent(encoded);
+}
+function requireTaskGroup(name) {
+  throw new CommandFailure(
+    "group_required",
+    name ? `OpenCLI group "${name}" does not exist.` : "A Chrome task group is required to open a page.",
+    "First run opencli browser group open <name>, then set OPENCLI_GROUP=<name> for the task commands."
+  );
 }
 function getIdleTimeout(key) {
   const session = automationSessions.get(key);
@@ -1374,7 +1520,9 @@ async function readRegistry() {
           windowId: typeof storedContainers.automation?.windowId === "number" ? storedContainers.automation.windowId : null
         }
       },
-      leases: stored.leases
+      leases: stored.leases,
+      taskGroups: stored.taskGroups,
+      taskChildTabs: stored.taskChildTabs
     };
   } catch {
     return emptyRegistry();
@@ -1416,7 +1564,9 @@ async function persistRuntimeState() {
       },
       automation: { windowId: ownedContainers.automation.windowId }
     },
-    leases
+    leases,
+    taskGroups: [...liveTaskGroups],
+    taskChildTabs: [...taskChildTabs]
   });
 }
 function scheduleIdleAlarm(leaseKey, timeout) {
@@ -1465,7 +1615,7 @@ function resetWindowIdleTimer(leaseKey, remainingMs) {
     if ((activeCommandCounts.get(leaseKey) ?? 0) > 0) {
       return;
     }
-    await releaseLease(leaseKey, "idle timeout");
+    await releaseLease(leaseKey, "idle timeout").catch((err) => console.warn("[opencli] Idle release failed:", err));
   }, interval);
 }
 async function focusOwnedWindowIfRequested(windowId, mode) {
@@ -1562,11 +1712,6 @@ async function collectOwnedGroupCandidates(role) {
         groupsById.set(group.id, group);
       }
     }
-  }
-  if (groupsById.size === 0) {
-    const reservedTabs = new Set([...automationSessions.values()].flatMap((session) => session.preferredTabId === null ? [] : [session.preferredTabId]));
-    const idleGroup = await findIdleInteractiveGroup(reservedTabs);
-    if (idleGroup) groupsById.set(idleGroup.id, idleGroup);
   }
   const candidates = await Promise.all([...groupsById.values()].map(toOwnedContainerGroupCandidate));
   return candidates.filter((candidate) => candidate !== null);
@@ -1778,10 +1923,9 @@ async function ensureOwnedContainerWindowUnlocked(role, initialUrl, mode = "back
   return { windowId: group?.windowId ?? container.windowId, initialTabId };
 }
 async function findReusableOwnedContainerTab(windowId, ownedGroupId) {
-  const idleUrl = await idlePlaceholderUrl();
   const tabs = await chrome.tabs.query({ windowId });
   const reusable = tabs.find(
-    (tab) => tab.id !== void 0 && initialTabIsAvailable(tab.id) && (isDebuggableUrl(tab.url) || idleUrl !== null && tab.url === idleUrl && !tab.pendingUrl) && (ownedGroupId === void 0 || ownedGroupId !== null && tab.groupId === ownedGroupId || !isSafeNavigationUrl(tab.url ?? ""))
+    (tab) => tab.id !== void 0 && initialTabIsAvailable(tab.id) && isDebuggableUrl(tab.url) && (ownedGroupId === void 0 || ownedGroupId !== null && tab.groupId === ownedGroupId || !isSafeNavigationUrl(tab.url ?? ""))
   );
   return reusable?.id;
 }
@@ -1798,24 +1942,28 @@ async function createOwnedTabLease(leaseKey, initialUrl) {
 async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl) {
   const targetUrl = initialUrl && isSafeNavigationUrl(initialUrl) ? initialUrl : BLANK_PAGE;
   const role = getOwnedWindowRole(leaseKey);
-  if (getWindowMode(leaseKey) === "dedicated") {
-    let windows;
-    if (typeof chrome.windows.getAll === "function") {
-      windows = await chrome.windows.getAll().catch(() => []);
-    } else {
-      const windowIds = new Set([...automationSessions.values()].filter((lease) => lease.dedicated).map((lease) => lease.windowId));
-      windows = await Promise.all([...windowIds].map((id) => chrome.windows.get(id).catch(() => void 0)));
+  const groupName = getTaskGroupFromKey(leaseKey);
+  if (groupName) {
+    const group2 = await findTaskGroup(groupName) ?? requireTaskGroup(groupName);
+    const current = automationSessions.get(leaseKey);
+    if (current?.preferredTabId != null) {
+      const tab3 = await chrome.tabs.get(current.preferredTabId);
+      if (tab3.groupId === group2.groupId && tab3.windowId === group2.windowId) return { tabId: tab3.id, tab: tab3 };
+      throw new CommandFailure("group_tab_moved", "The session tab was moved out of its OpenCLI group.");
     }
-    const bounds = await dedicatedBounds(windows.flatMap((win2) => win2 && win2.state !== "minimized" && win2.left !== void 0 && win2.top !== void 0 && win2.width !== void 0 && win2.height !== void 0 && win2.width > 0 && win2.height > 0 ? [{ left: win2.left, top: win2.top, width: win2.width, height: win2.height }] : []));
-    const win = await chrome.windows.create({ url: targetUrl, focused: false, ...bounds });
-    if (win?.id === void 0) throw new Error("Failed to create dedicated window");
-    const [tab2] = win.tabs?.length ? win.tabs : await chrome.tabs.query({ windowId: win.id });
-    if (tab2?.id === void 0) throw new Error("Dedicated window did not return a tab");
+    const tab2 = await chrome.tabs.create({ windowId: group2.windowId, url: targetUrl, active: true });
+    if (tab2.id === void 0) throw new Error("Chrome did not return an ID for the task tab.");
+    try {
+      await chrome.tabs.group({ tabIds: tab2.id, groupId: group2.groupId });
+    } catch (err) {
+      await removeBrowserTab(tab2.id);
+      throw err;
+    }
     setLeaseSession(leaseKey, {
       session: getSessionFromKey(leaseKey),
       surface: getSurfaceFromKey(leaseKey),
       kind: "owned",
-      windowId: win.id,
+      windowId: group2.windowId,
       owned: true,
       preferredTabId: tab2.id,
       dedicated: true
@@ -1823,11 +1971,11 @@ async function createOwnedTabLeaseUnlocked(leaseKey, initialUrl) {
     resetWindowIdleTimer(leaseKey);
     return { tabId: tab2.id, tab: tab2 };
   }
+  if (getWindowMode(leaseKey) === "dedicated") requireTaskGroup();
   const { windowId, initialTabId } = await ensureOwnedContainerWindow(role, BLANK_PAGE, getWindowMode(leaseKey));
   let tab;
   if (initialTabIsAvailable(initialTabId)) {
     tab = await chrome.tabs.get(initialTabId);
-    await consumeIdlePlaceholder(tab);
     if (!isTargetUrl(tab.url, targetUrl)) {
       tab = await chrome.tabs.update(initialTabId, { url: targetUrl });
       await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1899,6 +2047,7 @@ chrome.windows.onRemoved.addListener(async (windowId) => {
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await workerReady;
   evictTab(tabId);
+  taskChildTabs.delete(tabId);
   for (const [leaseKey, session] of automationSessions.entries()) {
     if (session.preferredTabId === tabId) {
       if (session.idleTimer) clearTimeout(session.idleTimer);
@@ -1910,6 +2059,42 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   }
   await persistRuntimeState();
 });
+async function adoptTaskTab(tabId, name, group) {
+  const tab = await chrome.tabs.get(tabId);
+  taskChildTabs.set(tabId, name);
+  await persistRuntimeState();
+  if (!group || tab.windowId === group.windowId && tab.groupId === group.groupId) return tab;
+  try {
+    if (tab.windowId !== group.windowId) await chrome.tabs.move(tabId, { windowId: group.windowId, index: -1 });
+    await chrome.tabs.group({ tabIds: tabId, groupId: group.groupId });
+  } catch (error) {
+    console.warn("[opencli] Could not move task child tab into its group:", error);
+  }
+  return chrome.tabs.get(tabId);
+}
+function taskNameForTab(tabId) {
+  const lease = [...automationSessions].find(([, entry]) => entry.preferredTabId === tabId);
+  return taskChildTabs.get(tabId) ?? (lease && getTaskGroupFromKey(lease[0]));
+}
+function taskTabCreated(sourceTabId, tabId) {
+  const sourceTask = taskNameForTab(sourceTabId);
+  return withLeaseMutation(async () => {
+    await workerReady;
+    if (taskChildTabs.has(tabId)) return;
+    const name = sourceTask ?? taskNameForTab(sourceTabId);
+    if (!name) return;
+    const group = await findTaskGroup(name);
+    if (group?.anchorId === tabId) return;
+    try {
+      await adoptTaskTab(tabId, name, group);
+    } catch {
+    }
+  });
+}
+chrome.tabs.onCreated?.addListener((tab) => {
+  if (tab.openerTabId !== void 0 && tab.id !== void 0) return taskTabCreated(tab.openerTabId, tab.id);
+});
+chrome.webNavigation?.onCreatedNavigationTarget.addListener(({ sourceTabId, tabId }) => taskTabCreated(sourceTabId, tabId));
 let initialized = false;
 function initialize() {
   if (initialized) return;
@@ -1954,7 +2139,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     resetWindowIdleTimer(leaseKey);
     return;
   }
-  await releaseLease(leaseKey, "idle alarm");
+  await releaseLease(leaseKey, "idle alarm").catch((err) => console.warn("[opencli] Idle release failed:", err));
 });
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "getStatus") {
@@ -1989,12 +2174,91 @@ async function fetchDaemonVersion() {
     return null;
   }
 }
+async function handleTaskGroup(cmd) {
+  const name = cmd.taskGroup?.trim();
+  if (!name) return errorResult(cmd.id, new CommandFailure("group_required", "A task group name is required."));
+  return withLeaseMutation(async () => {
+    try {
+      const group = await findTaskGroup(name);
+      if (!group && cmd.action === "group-open") {
+        if ([...automationSessions.keys()].some((key) => getTaskGroupFromKey(key) === name) || [...taskChildTabs.values()].includes(name)) {
+          throw new CommandFailure("group_anchor_missing", "The original group anchor is missing. Close its remaining sessions before reopening the group.");
+        }
+        const windows = await chrome.windows.getAll();
+        const bounds = await dedicatedBounds(windows.flatMap((win2) => win2.state !== "minimized" && win2.left !== void 0 && win2.top !== void 0 && win2.width !== void 0 && win2.height !== void 0 && win2.width > 0 && win2.height > 0 ? [{ left: win2.left, top: win2.top, width: win2.width, height: win2.height }] : []));
+        const token = crypto.randomUUID();
+        await saveTaskMarker(name, token);
+        const win = await chrome.windows.create({ url: markerUrl(token), focused: false, ...bounds });
+        if (win.id === void 0) throw new Error("Chrome did not return a window ID for the task group.");
+        const [tab] = win.tabs?.length ? win.tabs : await chrome.tabs.query({ windowId: win.id });
+        if (tab?.id === void 0) throw new Error("Chrome did not return a tab ID for the task group.");
+        try {
+          const groupId2 = await chrome.tabs.group({ tabIds: tab.id, createProperties: { windowId: win.id } });
+          await chrome.tabGroups.update(groupId2, { title: `OpenCLI · ${name}`, color: OWNED_TAB_GROUP_COLOR });
+          liveTaskGroups.add(name);
+          await persistRuntimeState();
+          return { id: cmd.id, ok: true, data: { name, contextId: currentContextId, windowId: win.id, groupId: groupId2, remaining: 0, tabs: [] } };
+        } catch (err) {
+          await removeBrowserTab(tab.id);
+          throw err;
+        }
+      }
+      if (!group) requireTaskGroup(name);
+      const { windowId, groupId, anchorId } = group;
+      const tabs = (await chrome.tabs.query({ windowId })).filter((tab) => tab.id !== anchorId);
+      const tracked = /* @__PURE__ */ new Set([
+        ...[...taskChildTabs].filter(([, task]) => task === name).map(([id]) => id),
+        ...[...automationSessions].filter(([key]) => getTaskGroupFromKey(key) === name).map(([, lease]) => lease.preferredTabId)
+      ]);
+      for (const tab of await chrome.tabs.query({})) {
+        if (tracked.has(tab.id) && !tabs.some((listed) => listed.id === tab.id)) tabs.push(tab);
+      }
+      const data = { name, contextId: currentContextId, windowId, groupId, remaining: tabs.length, tabs: tabs.map((tab) => ({
+        tabId: tab.id,
+        windowId: tab.windowId,
+        url: tab.url ?? tab.pendingUrl ?? null,
+        session: [...automationSessions.values()].find((lease) => lease.preferredTabId === tab.id)?.session ?? null
+      })) };
+      if (cmd.action === "group-close") {
+        if (tabs.length) {
+          return { id: cmd.id, ok: false, errorCode: "group_has_tabs", error: "Close the remaining tabs before closing the group.", data };
+        }
+        await removeBrowserTab(anchorId, true);
+        if (await windowExists(windowId)) throw new CommandFailure("window_close_failed", "The Chrome task window is still open.");
+        await forgetTaskMarker(name);
+        liveTaskGroups.delete(name);
+        await persistRuntimeState();
+        return { id: cmd.id, ok: true, data: { ...data, closed: true } };
+      }
+      if (cmd.action === "group-open") {
+        liveTaskGroups.add(name);
+        await persistRuntimeState();
+      }
+      return { id: cmd.id, ok: true, data };
+    } catch (err) {
+      return errorResult(cmd.id, err);
+    }
+  });
+}
 async function handleCommand(cmd) {
+  if (cmd.action === "profile-identity") {
+    const info = await chrome.identity?.getProfileUserInfo({
+      accountStatus: chrome.identity.AccountStatus.ANY
+    }).catch(() => void 0);
+    return { id: cmd.id, ok: true, data: { googleEmail: info?.email || "unknown" } };
+  }
+  if (cmd.action === "group-open" || cmd.action === "group-close" || cmd.action === "group-status") {
+    await workerReady;
+    return handleTaskGroup(cmd);
+  }
   if (cmd.action === "sessions") {
+    await workerReady;
+    await withLeaseMutation(sweepIdlePlaceholder);
     return { id: cmd.id, ok: true, data: [...automationSessions.entries()].map(([key, lease]) => ({
       session: lease.session,
       surface: lease.surface,
       windowId: lease.windowId,
+      ...getTaskGroupFromKey(key) && { group: getTaskGroupFromKey(key) },
       dedicated: lease.dedicated === true,
       keepAlive: getIdleTimeout(key) === IDLE_TIMEOUT_NONE
     })) };
@@ -2002,19 +2266,31 @@ async function handleCommand(cmd) {
   if (cmd.action === "chrome-describe" || cmd.action === "chrome-call") {
     try {
       if (cmd.action === "chrome-describe") return { id: cmd.id, ok: true, data: await describeChrome(cmd.chromeMethod) };
-      return await withLeaseMutation(async () => ({ id: cmd.id, ok: true, data: await callChrome(
-        cmd.chromeMethod ?? "",
-        cmd.chromeArgs ?? [],
-        new Set([...automationSessions.values()].map((s) => s.preferredTabId).filter((id) => id !== null)),
-        /* @__PURE__ */ new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map((c) => c.groupId).filter((id) => id !== null)])
-      ) }));
+      await workerReady;
+      return await withLeaseMutation(async () => {
+        const method = cmd.chromeMethod ?? "";
+        const name = cmd.taskGroup?.trim();
+        const group2 = createsChromePages(method) ? name && await findTaskGroup(name) || requireTaskGroup(name) : void 0;
+        const data = await callChrome(
+          method,
+          cmd.chromeArgs ?? [],
+          new Set([...automationSessions.values()].map((s) => s.preferredTabId).filter((id) => id !== null)),
+          /* @__PURE__ */ new Set([...interactiveGroupLedger, ...Object.values(ownedContainers).map((c) => c.groupId).filter((id) => id !== null)]),
+          group2 && name ? { windowId: group2.windowId, adopt: (id) => adoptTaskTab(id, name, group2) } : void 0
+        );
+        return { id: cmd.id, ok: true, data };
+      });
     } catch (error) {
       return errorResult(cmd.id, error);
     }
   }
   const session = getSessionName(cmd.session);
   const surface = getCommandSurface(cmd);
-  const leaseKey = getLeaseKey(session, surface);
+  const group = cmd.taskGroup?.trim();
+  const leaseKey = getLeaseKey(session, surface, group);
+  if (closingLeases.has(leaseKey)) {
+    return errorResult(cmd.id, new CommandFailure("session_busy", "This session is closing; retry after cleanup finishes."));
+  }
   if (cmd.requireExistingSession && surface === "browser" && !automationSessions.has(leaseKey)) {
     return errorResult(cmd.id, new CommandFailure(
       "session_not_found",
@@ -2022,8 +2298,17 @@ async function handleCommand(cmd) {
       "Start it with opencli browser --session <name> open <url>."
     ));
   }
-  if (closingLeases.has(leaseKey)) {
-    return errorResult(cmd.id, new CommandFailure("session_busy", "This session is closing; retry after cleanup finishes."));
+  const opensPage = cmd.action === "navigate" || cmd.action === "tabs" && cmd.op === "new";
+  const createsLease = opensPage || !automationSessions.has(leaseKey) && !cmd.requireExistingSession && (["exec", "frames", "screenshot", "cdp", "set-file-input", "insert-text", "network-capture-start", "network-capture-read"].includes(cmd.action) || cmd.action === "tabs" && cmd.op === "close");
+  if (createsLease && !group && automationSessions.get(leaseKey)?.kind !== "bound") {
+    return errorResult(cmd.id, new CommandFailure(
+      "group_required",
+      "A Chrome task group is required to open a page.",
+      "First run opencli browser group open <name>, then set OPENCLI_GROUP=<name> for the task commands."
+    ));
+  }
+  if (group && cmd.action === "bind") {
+    return errorResult(cmd.id, new CommandFailure("group_bind_unsupported", "Task groups cannot bind user tabs."));
   }
   if (cmd.windowMode === "foreground" || cmd.windowMode === "background" || cmd.windowMode === "dedicated") {
     setSessionOverride(leaseKey, { windowMode: cmd.windowMode });
@@ -2155,6 +2440,23 @@ async function resolveCommandTabId(cmd) {
 }
 async function resolveTab(tabId, leaseKey, initialUrl) {
   const existingSession = automationSessions.get(leaseKey);
+  const taskGroup = getTaskGroupFromKey(leaseKey);
+  if (taskGroup && existingSession?.preferredTabId != null) {
+    const group2 = await findTaskGroup(taskGroup) ?? requireTaskGroup(taskGroup);
+    const preferred = existingSession.preferredTabId;
+    const tab = await chrome.tabs.get(preferred).catch(() => null);
+    if (!tab) {
+      await removeLeaseSession(leaseKey);
+      return createOwnedTabLease(leaseKey, initialUrl);
+    }
+    if (tab.windowId !== group2.windowId || tab.groupId !== group2.groupId) {
+      throw new CommandFailure("group_tab_moved", "The session tab was moved out of its OpenCLI group.");
+    }
+    if (tabId !== void 0 && tabId !== preferred) {
+      throw new CommandFailure("group_tab_mismatch", "Use the session that owns the requested task tab.");
+    }
+    return { tabId: preferred, tab };
+  }
   if (tabId !== void 0) {
     try {
       const tab = await chrome.tabs.get(tabId);
@@ -2336,14 +2638,8 @@ async function handleFrames(cmd, leaseKey) {
 function preferOwnedTab(leaseKey, tabId) {
   const session = automationSessions.get(leaseKey);
   if (!session?.owned) return;
-  setLeaseSession(leaseKey, {
-    session: session.session,
-    surface: session.surface,
-    kind: session.kind,
-    windowId: session.windowId,
-    owned: true,
-    preferredTabId: tabId
-  });
+  session.preferredTabId = tabId;
+  void persistRuntimeState();
 }
 async function handleNavigate(cmd, leaseKey) {
   if (!cmd.url) return { id: cmd.id, ok: false, error: "Missing url" };
@@ -2449,7 +2745,7 @@ async function handleTabs(cmd, leaseKey) {
       if (session?.dedicated) {
         return errorResult(cmd.id, new CommandFailure(
           "usage_error",
-          "Dedicated sessions own one tab. Use a new session to open another dedicated window."
+          "Each session names one tab. Use a new --session in the same OPENCLI_GROUP to open another tab."
         ));
       }
       const windowId = await getAutomationWindow(leaseKey);
@@ -2481,8 +2777,7 @@ async function handleTabs(cmd, leaseKey) {
         if (currentSession2?.preferredTabId === target.id) {
           await releaseLease(leaseKey, "tab close");
         } else {
-          await safeDetach(target.id);
-          await chrome.tabs.remove(target.id);
+          await removeBrowserTab(target.id);
         }
         return { id: cmd.id, ok: true, data: { closed: closedPage2 } };
       }
@@ -2502,15 +2797,14 @@ async function handleTabs(cmd, leaseKey) {
         } catch {
           return { id: cmd.id, ok: false, error: `Page no longer exists` };
         }
-        if (tab.windowId !== session.windowId) {
+        if (tab.windowId !== session.windowId || getTaskGroupFromKey(leaseKey) && tabId2 !== session.preferredTabId) {
           return { id: cmd.id, ok: false, error: `Page is not in the automation container` };
         }
         const closedPage2 = await resolveTargetId(tabId2).catch(() => void 0);
         if (session.preferredTabId === tabId2) {
           await releaseLease(leaseKey, "tab close");
         } else {
-          await safeDetach(tabId2);
-          await chrome.tabs.remove(tabId2);
+          await removeBrowserTab(tabId2);
         }
         return { id: cmd.id, ok: true, data: { closed: closedPage2 } };
       }
@@ -2521,8 +2815,7 @@ async function handleTabs(cmd, leaseKey) {
       if (currentSession?.preferredTabId === tabId) {
         await releaseLease(leaseKey, "tab close");
       } else {
-        await safeDetach(tabId);
-        await chrome.tabs.remove(tabId);
+        await removeBrowserTab(tabId);
       }
       return { id: cmd.id, ok: true, data: { closed: closedPage } };
     }
@@ -2538,7 +2831,7 @@ async function handleTabs(cmd, leaseKey) {
         } catch {
           return { id: cmd.id, ok: false, error: `Page no longer exists` };
         }
-        if (!session2 || tab.windowId !== session2.windowId) {
+        if (!session2 || tab.windowId !== session2.windowId || getTaskGroupFromKey(leaseKey) && cmdTabId !== session2.preferredTabId) {
           return { id: cmd.id, ok: false, error: `Page is not in the automation container` };
         }
         await chrome.tabs.update(cmdTabId, { active: true });
@@ -2675,8 +2968,7 @@ async function handleCloseWindow(cmd, leaseKey) {
         if (tab.groupId !== void 0 && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
           await chrome.tabs.ungroup(tabId);
         }
-        await safeDetach(tabId);
-        await chrome.tabs.remove(tabId);
+        await removeBrowserTab(tabId);
         evictTab(tabId);
         await removeLeaseSession(leaseKey);
         return { id: cmd.id, ok: true, data: { closed: true, session: session.session, tabCleanup: "closed-owned-tab" } };
@@ -2686,9 +2978,19 @@ async function handleCloseWindow(cmd, leaseKey) {
       }
     });
   }
-  const sessionName = automationSessions.get(leaseKey)?.session ?? getSessionFromKey(leaseKey);
-  await releaseLease(leaseKey, "explicit close");
-  return { id: cmd.id, ok: true, data: { closed: true, session: sessionName } };
+  return withLeaseMutation(async () => {
+    if ((activeCommandCounts.get(leaseKey) ?? 0) > 1) {
+      throw new CommandFailure("session_busy", "Cannot close a tab while another command is using this session.");
+    }
+    closingLeases.add(leaseKey);
+    try {
+      const sessionName = automationSessions.get(leaseKey)?.session ?? getSessionFromKey(leaseKey);
+      await releaseLease(leaseKey, "explicit close");
+      return { id: cmd.id, ok: true, data: { closed: true, session: sessionName } };
+    } finally {
+      closingLeases.delete(leaseKey);
+    }
+  });
 }
 async function handleSetFileInput(cmd, leaseKey) {
   if (!cmd.files || !Array.isArray(cmd.files) || cmd.files.length === 0) {
@@ -2757,28 +3059,19 @@ async function releaseLease(leaseKey, reason = "released") {
   if (session.owned) {
     const tabId = session.preferredTabId;
     if (tabId !== null) {
-      const hasOtherOwnedLease = [...automationSessions.entries()].some(
-        ([otherLease, otherSession]) => otherLease !== leaseKey && otherSession.owned && otherSession.windowId === session.windowId && otherSession.preferredTabId !== null
+      const shared = [...automationSessions.entries()].some(
+        ([key, lease]) => key !== leaseKey && lease.preferredTabId === tabId
       );
-      await safeDetach(tabId);
-      evictTab(tabId);
-      if (session.dedicated || hasOtherOwnedLease) {
-        await chrome.tabs.remove(tabId).catch(() => {
-        });
-        console.log(`[opencli] Released owned tab lease ${tabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
-      } else {
+      if (!shared) {
         try {
-          const role = getOwnedWindowRole(leaseKey);
-          const idleUrl = role === "interactive" ? await parkIdleInteractiveTab(tabId, session.windowId) : null;
-          const tab = await chrome.tabs.update(tabId, { url: idleUrl ?? BLANK_PAGE, active: true });
-          const group = await ensureOwnedContainerGroup(getOwnedWindowRole(leaseKey), session.windowId, [tab.id ?? tabId]);
-          if (group) session.windowId = group.windowId;
-          console.log(`[opencli] Released owned tab lease ${tabId} as reusable placeholder (session=${session.session}, surface=${session.surface}, ${reason})`);
-        } catch {
-          await chrome.tabs.remove(tabId).catch(() => {
-          });
-          console.log(`[opencli] Released owned tab lease ${tabId} (session=${session.session}, surface=${session.surface}, ${reason})`);
+          await removeBrowserTab(tabId);
+        } catch (err) {
+          if (!(err instanceof Error) || classifyExtensionError(err.message) !== "tab_gone") {
+            resetWindowIdleTimer(leaseKey);
+            throw err;
+          }
         }
+        evictTab(tabId);
       }
     } else {
       console.log(`[opencli] Released legacy owned window lease ${session.windowId} without closing container (session=${session.session}, surface=${session.surface}, ${reason})`);
@@ -2791,8 +3084,24 @@ async function releaseLease(leaseKey, reason = "released") {
   sessionOverrides.delete(leaseKey);
   await persistRuntimeState();
 }
+async function sweepIdlePlaceholder() {
+  try {
+    const reserved = new Set([...automationSessions.values()].flatMap((lease) => lease.preferredTabId === null ? [] : [lease.preferredTabId]));
+    await removeIdleInteractivePlaceholder((tabId) => reserved.has(tabId));
+    await sweepTaskMarkers(liveTaskGroups, reserved);
+  } catch (err) {
+    console.warn("[opencli] Could not clean up the old idle window:", err);
+  }
+}
 async function reconcileTargetLeaseRegistry() {
   const registry = await readRegistry();
+  taskChildTabs.clear();
+  const existingTabs = registry.taskChildTabs?.length ? await chrome.tabs.query({}) : [];
+  for (const [id, task] of registry.taskChildTabs ?? []) {
+    if (existingTabs.some((tab) => tab.id === id)) taskChildTabs.set(id, task);
+  }
+  liveTaskGroups.clear();
+  for (const name of registry.taskGroups ?? []) liveTaskGroups.add(name);
   interactiveGroupLedger.clear();
   for (const id of registry.ownedContainers.interactive.groupIds) interactiveGroupLedger.add(id);
   for (const role of Object.keys(ownedContainers)) {
@@ -2855,6 +3164,7 @@ async function reconcileTargetLeaseRegistry() {
     } catch {
     }
   }
+  await sweepIdlePlaceholder();
   try {
     await ensureOwnedContainerGroup("interactive", null, []);
   } catch (err) {
